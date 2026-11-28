@@ -23,11 +23,16 @@ def _resolve_binary(name: str, configured_path: Path | None) -> Path:
 
 
 def resolve_binaries(cfg: Config) -> tuple[Path, Path]:
-    return _resolve_binary("ffmpeg", cfg.ffmpeg_path), _resolve_binary("ffprobe", cfg.ffprobe_path)
+    return _resolve_binary("ffmpeg", cfg.ffmpeg_path), resolve_ffprobe(cfg)
 
 
-def probe(ffprobe: Path, path: Path) -> dict[str, Any]:
-    command = [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
+def resolve_ffprobe(cfg: Config) -> Path:
+    return _resolve_binary("ffprobe", cfg.ffprobe_path)
+
+
+def probe(ffprobe: Path, path: Path, *, show_entries: str | None = None) -> dict[str, Any]:
+    entries = ["-show_format", "-show_streams"] if show_entries is None else ["-show_entries", show_entries]
+    command = [ffprobe, "-v", "error", *entries, "-of", "json", path]
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
     except subprocess.CalledProcessError as exc:

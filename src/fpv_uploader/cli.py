@@ -5,6 +5,8 @@ from pathlib import Path
 
 from .config import load_config
 from .errors import FpvError
+from .media import resolve_ffprobe
+from .tracks import load_tracks, sync_tracks, validate_tracks
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,7 +34,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if exc.code == 0 else 1
 
     try:
-        load_config(args.config)
+        cfg = load_config(args.config)
+        if args.command == "tracks" and args.tracks_command == "sync":
+            added = sync_tracks(cfg, resolve_ffprobe(cfg))
+            if not added:
+                print("tracks.yaml est à jour")
+            for track in added:
+                note = " (artiste inconnu)" if track.artist == "Unknown" else ""
+                print(f"{track.title} — {track.artist}{note}")
+            return 0
+        if args.command == "run":
+            validate_tracks(cfg, load_tracks(cfg))
     except FpvError as exc:
         if args.debug:
             traceback.print_exc()
