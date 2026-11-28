@@ -197,6 +197,14 @@ Versions vérifiées : google-api-python-client 2.202.0, google-auth-oauthlib 1.
   - sinon `InstalledAppFlow.from_client_secrets_file(client_secret_file, SCOPES)
     .run_local_server(port=0, access_type="offline", prompt="consent")` (les kwargs sont transmis à
     `authorization_url`), puis `token.json` = `creds.to_json()` ;
+  - **Expiration gérée proprement** (en mode « Test », le refresh token expire au bout de 7 jours ; on accepte
+    de se reconnecter chaque semaine) : si `creds.refresh()` lève `google.auth.exceptions.RefreshError`
+    (ex. `invalid_grant`), ou si `token.json` est illisible ou n'a pas le bon scope, on affiche
+    « Autorisation YouTube expirée ou révoquée, réautorisation dans le navigateur… », on relance
+    `run_local_server` et on réécrit `token.json`, puis le traitement continue sans relancer la commande.
+    Dans `run`, l'auth est faite **avant** le premier rendu, pour ne pas bloquer au milieu d'un lot.
+    Si une `RefreshError` survient quand même pendant un upload : arrêt propre (code 1) avec ce même message
+    et la consigne de relancer. L'état reste cohérent grâce à la reprise.
   - `client_secret.json` absent → message renvoyant à la section API du README.
   - `build("youtube", "v3", credentials=creds)`.
 - Upload : `youtube.videos().insert(part="snippet,status", notifySubscribers=<cfg>, body={snippet: {title,
@@ -285,6 +293,8 @@ d'upload entre deux exécutions.
     - `--dry-run` → pas d'état écrit, pas d'appel API, `.mov` présents ;
     - `--unlisted` → `privacyStatus: unlisted` ;
     - `--state` → fichier alternatif ;
+  - auth (flow et `Credentials` mockés) : token valide → pas de flow ; `RefreshError` → flow relancé et
+    `token.json` réécrit ; token absent → flow ;
   - gabarits : clé inconnue, titre > 100 caractères, `<` interdit.
 
 ## 12. Découpage en tâches (déléguées à Codex, relues et testées une par une)
