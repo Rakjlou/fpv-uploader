@@ -32,6 +32,10 @@ Chaque nouvelle vidéo est ajoutée en tête de la playlist configurée, « Tiny
 Placez les vidéos source dans `videos/` et les morceaux de la Bibliothèque audio YouTube dans `tracks/`.
 Pour publier, renseignez `playlist_id` et configurez l’accès à YouTube.
 
+Raccourcis : double-cliquez sur **`upload.cmd`** (la fenêtre reste ouverte à la fin), ou lancez `.\upload.ps1`
+depuis PowerShell. Les deux exécutent `uv run fpv-uploader run` depuis le dossier du projet et acceptent les mêmes
+options (`--dry-run`, `--unlisted`, `--state …`).
+
 | Commande | Effet |
 | --- | --- |
 | `uv run fpv-uploader run --dry-run` | Produit les MOV dans `output/` et affiche le titre, la durée, les morceaux et la description, sans appeler YouTube, déplacer les sources ni écrire l’état. |
