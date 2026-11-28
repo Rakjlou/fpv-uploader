@@ -1,0 +1,18 @@
+# Secrets / état local
+client_secret*.json
+token.json
+state.json
+*_state.json
+config.yaml
+
+# Médias et sorties
+videos/
+tracks/
+output/
+done/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

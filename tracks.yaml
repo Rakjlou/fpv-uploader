@@ -1,0 +1,102 @@
+# Généré depuis tracks/ (aucun tag ID3 présent : titre/artiste déduits du nom de fichier « Titre - Artiste.mp3 »)
+tracks:
+  - file: "Akatsuki Rising - The Mini Vandals.mp3"
+    title: "Akatsuki Rising"
+    artist: "The Mini Vandals"
+    duration: 129.07
+    license: youtube-audio-library
+  - file: "Amazing Grace - Casa Rosa.mp3"
+    title: "Amazing Grace"
+    artist: "Casa Rosa"
+    duration: 123.19
+    license: youtube-audio-library
+  - file: "Aomori Wings - The Mini Vandals.mp3"
+    title: "Aomori Wings"
+    artist: "The Mini Vandals"
+    duration: 122.80
+    license: youtube-audio-library
+  - file: "Como Vamos_ - Casa Rosa.mp3"
+    title: "Como Vamos_"
+    artist: "Casa Rosa"
+    duration: 102.37
+    license: youtube-audio-library
+  - file: "Curadora - Casa Rosa.mp3"
+    title: "Curadora"
+    artist: "Casa Rosa"
+    duration: 107.02
+    license: youtube-audio-library
+  - file: "Event Horizon - The Grey Room _ Density & Time.mp3"
+    title: "Event Horizon"
+    artist: "The Grey Room _ Density & Time"
+    duration: 240.04
+    license: youtube-audio-library
+  - file: "Frame-Dragging - The Grey Room _ Density & Time.mp3"
+    title: "Frame-Dragging"
+    artist: "The Grey Room _ Density & Time"
+    duration: 201.67
+    license: youtube-audio-library
+  - file: "Jomon Grove - The Mini Vandals.mp3"
+    title: "Jomon Grove"
+    artist: "The Mini Vandals"
+    duration: 187.09
+    license: youtube-audio-library
+  - file: "Laniakea - The Grey Room _ Density & Time.mp3"
+    title: "Laniakea"
+    artist: "The Grey Room _ Density & Time"
+    duration: 240.04
+    license: youtube-audio-library
+  - file: "Long Goodbyes to Longer Friends - Schwartzy.mp3"
+    title: "Long Goodbyes to Longer Friends"
+    artist: "Schwartzy"
+    duration: 179.12
+    license: youtube-audio-library
+  - file: "Nebula - The Grey Room _ Density & Time.mp3"
+    title: "Nebula"
+    artist: "The Grey Room _ Density & Time"
+    duration: 189.52
+    license: youtube-audio-library
+  - file: "Otros Hijos - Casa Rosa.mp3"
+    title: "Otros Hijos"
+    artist: "Casa Rosa"
+    duration: 122.85
+    license: youtube-audio-library
+  - file: "Pienso Viento - Casa Rosa.mp3"
+    title: "Pienso Viento"
+    artist: "Casa Rosa"
+    duration: 157.47
+    license: youtube-audio-library
+  - file: "Rain Over Kyoto Station - The Mini Vandals.mp3"
+    title: "Rain Over Kyoto Station"
+    artist: "The Mini Vandals"
+    duration: 164.55
+    license: youtube-audio-library
+  - file: "Singularity - The Grey Room _ Density & Time.mp3"
+    title: "Singularity"
+    artist: "The Grey Room _ Density & Time"
+    duration: 313.99
+    license: youtube-audio-library
+  - file: "Sizzr - Schwartzy.mp3"
+    title: "Sizzr"
+    artist: "Schwartzy"
+    duration: 180.58
+    license: youtube-audio-library
+  - file: "Sleep Music No. 1 - Chris Haugen.mp3"
+    title: "Sleep Music No. 1"
+    artist: "Chris Haugen"
+    duration: 194.19
+    license: youtube-audio-library
+  - file: "Spaghettification - The Grey Room _ Density & Time.mp3"
+    title: "Spaghettification"
+    artist: "The Grey Room _ Density & Time"
+    duration: 351.22
+    license: youtube-audio-library
+  - file: "Tiburtina - Schwartzy.mp3"
+    title: "Tiburtina"
+    artist: "Schwartzy"
+    duration: 180.04
+    license: youtube-audio-library
+  - file: "Viral Bliss, Im Uncomfortable - Ryan Stasik.mp3"
+    title: "Viral Bliss, Im Uncomfortable"
+    artist: "Ryan Stasik"
+    duration: 169.46
+    license: youtube-audio-library
