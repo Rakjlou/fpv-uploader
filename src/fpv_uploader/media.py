@@ -32,7 +32,21 @@ def resolve_ffprobe(cfg: Config) -> Path:
 
 def probe(ffprobe: Path, path: Path, *, show_entries: str | None = None) -> dict[str, Any]:
     entries = ["-show_format", "-show_streams"] if show_entries is None else ["-show_entries", show_entries]
-    command = [ffprobe, "-v", "error", *entries, "-of", "json", path]
+    return _probe_json(ffprobe, path, entries)
+
+
+def count_video_packets(ffprobe: Path, path: Path) -> int:
+    info = _probe_json(
+        ffprobe, path, ["-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets"]
+    )
+    try:
+        return int(info["streams"][0]["nb_read_packets"])
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise FpvError(f"Nombre de paquets vidéo ffprobe indisponible pour {path}.") from exc
+
+
+def _probe_json(ffprobe: Path, path: Path, options: list[str]) -> dict[str, Any]:
+    command = [ffprobe, "-v", "error", *options, "-of", "json", path]
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
     except subprocess.CalledProcessError as exc:
