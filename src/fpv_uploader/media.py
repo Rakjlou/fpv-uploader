@@ -1,0 +1,48 @@
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+from .errors import FpvError
+
+
+def natural_key(name: str) -> list[str | int]:
+    return [int(part) if part.isdecimal() else part.casefold() for part in re.split(r"(\d+)", name)]
+
+
+def _resolve_binary(name: str, configured_path: Path | None) -> Path:
+    found = shutil.which(name)
+    if found is not None:
+        return Path(found)
+    if configured_path is not None and configured_path.is_file():
+        return configured_path
+    raise FpvError(f"{name} introuvable. Installez FFmpeg : winget install --id Gyan.FFmpeg -e")
+
+
+def resolve_binaries(cfg: Config) -> tuple[Path, Path]:
+    return _resolve_binary("ffmpeg", cfg.ffmpeg_path), _resolve_binary("ffprobe", cfg.ffprobe_path)
+
+
+def probe(ffprobe: Path, path: Path) -> dict[str, Any]:
+    command = [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
+    try:
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
+    except subprocess.CalledProcessError as exc:
+        raise FpvError(f"ffprobe a échoué pour {path} (code {exc.returncode}) : {exc.stderr.strip()}") from exc
+    except OSError as exc:
+        raise FpvError(f"Impossible de lancer ffprobe ({ffprobe}) : {exc}") from exc
+
+    try:
+        info = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise FpvError(f"Réponse JSON de ffprobe invalide pour {path} : {exc}") from exc
+    if not isinstance(info, dict):
+        raise FpvError(f"Réponse JSON de ffprobe invalide pour {path} : objet attendu.")
+    return info
+
+
+def media_duration(info: dict[str, Any]) -> float:
+    return float(info["format"]["duration"])

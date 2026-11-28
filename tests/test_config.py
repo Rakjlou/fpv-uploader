@@ -1,0 +1,117 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fpv_uploader.config import Config, ConfigError, load_config, render_description, render_title
+
+
+def test_load_example(tmp_path: Path) -> None:
+    example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    path = tmp_path / "config.yaml"
+    path.write_bytes(example.read_bytes())
+    cfg = load_config(path)
+
+    defaults = tmp_path / "defaults.yaml"
+    defaults.write_text("{}", encoding="utf-8")
+    assert cfg == load_config(defaults)
+    assert cfg.crossfade_seconds == 5
+    assert cfg.video_extensions == [".avi"]
+    assert cfg.playlist_id is None
+    assert render_title(cfg, cfg.start_index) == "Air75II - Flight #25"
+    tracks = [
+        SimpleNamespace(title="Premier", artist="Artiste A"),
+        SimpleNamespace(title="Deuxième", artist="Artiste B"),
+    ]
+    assert render_description(cfg, 25, tracks) == "Musique :\n- Premier — Artiste A\n- Deuxième — Artiste B\n"
+
+
+def test_missing_config(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"Copiez config\.example\.yaml en config\.yaml"):
+        load_config(tmp_path / "config.yaml")
+
+
+def test_unknown_config_key(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("unknown_key: value", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"inconnue.*unknown_key"):
+        load_config(path)
+
+
+def test_config_paths_are_relative_to_the_config_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    path = folder / "config.yaml"
+    absolute = tmp_path / "bin" / "ffprobe.exe"
+    path.write_text(
+        f"videos_dir: ../custom-videos\nffmpeg_path: tools/ffmpeg.exe\nffprobe_path: '{absolute.as_posix()}'\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+
+    assert cfg.videos_dir == tmp_path / "custom-videos"
+    assert cfg.tracks_file == folder / "tracks.yaml"
+    assert cfg.state_file == folder / "state.json"
+    assert cfg.ffmpeg_path == folder / "tools" / "ffmpeg.exe"
+    assert cfg.ffprobe_path == absolute
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("video_extensions", "[.avi, 1]"),
+        ("videos_dir", "null"),
+        ("ffmpeg_path", "42"),
+        ("playlist_id", "42"),
+        ("category_id", "22"),
+        ("notify_subscribers", '"true"'),
+        ("start_index", "true"),
+        ("start_index", "0"),
+        ("audio_mode", "shuffle"),
+        ("crossfade_seconds", "-0.1"),
+        ("crossfade_seconds", "false"),
+        ("fade_out_seconds", "-1"),
+    ],
+)
+def test_invalid_config_values(tmp_path: Path, key: str, value: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f"{key}: {value}", encoding="utf-8")
+    with pytest.raises(ConfigError, match=key):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("key", "template"),
+    [
+        ("title_template", "{tracklist}"),
+        ("title_template", "{n:{unknown}}"),
+        ("description_template", "{title}"),
+        ("tracklist_line", "{n}"),
+    ],
+)
+def test_unknown_template_key(tmp_path: Path, key: str, template: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f'{key}: "{template}"', encoding="utf-8")
+    with pytest.raises(ConfigError, match=rf"inconnue.*{key}"):
+        load_config(path)
+
+
+def test_title_character_limit() -> None:
+    assert render_title(Config(title_template="é" * 100), 1) == "é" * 100
+    with pytest.raises(ConfigError, match="100 caractères"):
+        render_title(Config(title_template="é" * 101), 1)
+
+
+def test_description_utf8_byte_limit() -> None:
+    assert render_description(Config(description_template="é" * 2500), 1, []) == "é" * 2500
+    with pytest.raises(ConfigError, match="5000 octets"):
+        render_description(Config(description_template="é" * 2501), 1, [])
+
+
+@pytest.mark.parametrize("character", ["<", ">"])
+def test_angle_brackets_are_forbidden_in_rendered_metadata(character: str) -> None:
+    with pytest.raises(ConfigError, match="caractère interdit"):
+        render_title(Config(title_template=f"Vol {character}{{n}}"), 1)
+
+    with pytest.raises(ConfigError, match="caractère interdit"):
+        render_description(Config(), 1, [SimpleNamespace(title=character, artist="Artiste")])

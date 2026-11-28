@@ -1,0 +1,31 @@
+videos_dir: videos
+video_extensions: [".avi"]       # comparaison insensible à la casse
+tracks_dir: tracks
+tracks_file: tracks.yaml
+output_dir: output               # fichiers montés
+done_dir: done                   # sources traitées
+state_file: state.json           # surchargé par --state
+
+start_index: 25                  # lu UNIQUEMENT si le fichier d'état n'existe pas
+title_template: "Air75II - Flight #{n}"
+description_template: |
+  Musique :
+  {tracklist}
+tracklist_line: "- {title} — {artist}"
+
+audio_mode: random               # random | loop
+crossfade_seconds: 5             # fondu enchaîné entre deux morceaux (0 = concat simple)
+fade_out_seconds: 3
+audio_bitrate: 192k
+aspect: "4:3"
+
+playlist_id: null                # renseigné en phase 4
+category_id: "22"
+notify_subscribers: true
+made_for_kids: false
+
+client_secret_file: client_secret.json
+token_file: token.json
+
+ffmpeg_path: null                # utilisé seulement si ffmpeg n'est pas dans le PATH
+ffprobe_path: null

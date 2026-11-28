@@ -1,0 +1,23 @@
+[project]
+name = "fpv-uploader"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "google-api-python-client>=2.202",
+    "google-auth-oauthlib>=1.5",
+    "google-auth>=2.63",
+    "pyyaml>=6",
+]
+
+[project.scripts]
+fpv-uploader = "fpv_uploader.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
