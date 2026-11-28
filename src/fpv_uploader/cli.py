@@ -7,6 +7,18 @@ from .config import load_config
 from .errors import FpvError
 from .media import resolve_ffprobe
 from .tracks import load_tracks, sync_tracks, validate_tracks
+from .youtube import connect
+
+
+def _print_playlists(playlists: list[dict[str, str | int]]) -> None:
+    rows = [("ID", "Titre", "Confidentialité", "Nombre de vidéos")]
+    rows.extend(
+        (str(item["id"]), str(item["title"]), str(item["privacyStatus"]), str(item.get("itemCount", "—")))
+        for item in playlists
+    )
+    id_width, title_width, privacy_width, count_width = (max(map(len, col)) for col in zip(*rows))
+    for playlist_id, title, privacy, count in rows:
+        print(f"{playlist_id:<{id_width}}  {title:<{title_width}}  {privacy:<{privacy_width}}  {count:>{count_width}}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +54,12 @@ def main(argv: list[str] | None = None) -> int:
             for track in added:
                 note = " (artiste inconnu)" if track.artist == "Unknown" else ""
                 print(f"{track.title} — {track.artist}{note}")
+            return 0
+        if args.command == "auth":
+            print(f"Connecté à la chaîne : {connect(cfg).channel_title()}")
+            return 0
+        if args.command == "playlists":
+            _print_playlists(connect(cfg).list_my_playlists())
             return 0
         if args.command == "run":
             validate_tracks(cfg, load_tracks(cfg))

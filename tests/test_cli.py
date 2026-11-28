@@ -15,19 +15,15 @@ def test_invalid_arguments_return_error_code(capsys: pytest.CaptureFixture[str])
     assert "--unknown" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "command",
-    [["run", "--dry-run", "--unlisted", "--state", "other.json"], ["auth"], ["playlists"]],
-)
-def test_subcommands_load_config(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, command: list[str]
+def test_run_accepts_options_and_custom_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr("fpv_uploader.cli.load_tracks", lambda cfg: [])
     monkeypatch.setattr("fpv_uploader.cli.validate_tracks", lambda cfg, tracks: [])
 
-    assert main([*command, "--config", str(path)]) == 1
+    assert main(["run", "--dry-run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 1
     output = capsys.readouterr()
     assert output.out == "pas encore implémenté\n"
     assert output.err == ""
