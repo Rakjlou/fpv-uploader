@@ -3,10 +3,11 @@ import sys
 import traceback
 from pathlib import Path
 
+from . import pipeline
 from .config import load_config
 from .errors import FpvError
 from .media import resolve_ffprobe
-from .tracks import load_tracks, sync_tracks, validate_tracks
+from .tracks import sync_tracks
 from .youtube import connect
 
 
@@ -47,31 +48,28 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = load_config(args.config)
-        if args.command == "tracks" and args.tracks_command == "sync":
-            added = sync_tracks(cfg, resolve_ffprobe(cfg))
-            if not added:
-                print("tracks.yaml est à jour")
-            for track in added:
-                note = " (artiste inconnu)" if track.artist == "Unknown" else ""
-                print(f"{track.title} — {track.artist}{note}")
-            return 0
+        if args.command == "run":
+            return pipeline.run(cfg, dry_run=args.dry_run, unlisted=args.unlisted, state_path=args.state)
         if args.command == "auth":
             print(f"Connecté à la chaîne : {connect(cfg).channel_title()}")
             return 0
         if args.command == "playlists":
             _print_playlists(connect(cfg).list_my_playlists())
             return 0
-        if args.command == "run":
-            validate_tracks(cfg, load_tracks(cfg))
+
+        added = sync_tracks(cfg, resolve_ffprobe(cfg))
+        if not added:
+            print("tracks.yaml est à jour")
+        for track in added:
+            note = " (artiste inconnu)" if track.artist == "Unknown" else ""
+            print(f"{track.title} — {track.artist}{note}")
+        return 0
     except FpvError as exc:
         if args.debug:
             traceback.print_exc()
         else:
             print(str(exc), file=sys.stderr)
         return 1
-
-    print("pas encore implémenté")
-    return 1
 
 
 if __name__ == "__main__":

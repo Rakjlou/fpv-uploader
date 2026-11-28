@@ -1,7 +1,6 @@
 import math
 import os
 import tempfile
-import warnings
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -85,7 +84,9 @@ def _audio_files(directory: Path) -> list[Path]:
         raise TracksError(f"Impossible de lire le dossier des morceaux {directory} : {exc}") from exc
 
 
-def validate_tracks(cfg: Config, tracks: list[Track]) -> list[Track]:
+def validate_tracks(
+    cfg: Config, tracks: list[Track], *, warnings: list[str] | None = None
+) -> list[Track]:
     catalog_paths = {track.path(cfg) for track in tracks}
     missing = [path.name for path in _audio_files(cfg.tracks_dir) if path not in catalog_paths]
     errors = []
@@ -110,7 +111,8 @@ def validate_tracks(cfg: Config, tracks: list[Track]) -> list[Track]:
             errors.append(f"{label} : {', '.join(problems)}.")
 
         if track.file.strip() and not track.path(cfg).is_file():
-            warnings.warn(f"Entrée orpheline ignorée : {track.file}", stacklevel=2)
+            if warnings is not None:
+                warnings.append(f"Entrée orpheline ignorée : {track.file}")
         elif not problems:
             usable.append(track)
 

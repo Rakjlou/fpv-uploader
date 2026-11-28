@@ -83,9 +83,10 @@ def test_validate_reports_bad_license(cfg: Config, catalog: list[Track]) -> None
 
 def test_validate_warns_and_excludes_orphan(cfg: Config, catalog: list[Track]) -> None:
     orphan = replace(catalog[0], file="Absent.mp3")
+    warnings: list[str] = []
 
-    with pytest.warns(UserWarning, match=r"orpheline.*Absent\.mp3"):
-        assert validate_tracks(cfg, [orphan, *catalog]) == catalog
+    assert validate_tracks(cfg, [orphan, *catalog], warnings=warnings) == catalog
+    assert warnings == ["Entrée orpheline ignorée : Absent.mp3"]
 
 
 def test_validate_crossfade_minimum(cfg: Config, catalog: list[Track]) -> None:
