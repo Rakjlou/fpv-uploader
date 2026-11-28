@@ -84,7 +84,31 @@ Un chemin relatif fourni à `--state` part du dossier courant.
 
 ## Configuration de l'API YouTube
 
-À compléter après la configuration guidée (phase 4).
+Configuration faite une seule fois, dans la [Google Cloud Console](https://console.cloud.google.com) (écrans de novembre 2026).
+
+1. **Projet et API.** Créez un projet sur <https://console.cloud.google.com/projectcreate> (avec un compte Gmail
+   personnel, sans organisation : « No organization »). Activez **YouTube Data API v3** dans l'API Library
+   (<https://console.cloud.google.com/apis/library>), puis vérifiez sa présence dans
+   <https://console.cloud.google.com/apis/enabled>.
+   - Un projet supprimé reste 30 jours « en attente de suppression » et compte toujours dans le quota de projets.
+     Il peut être restauré depuis « Manage resources » › **Resources pending deletion** › **Restore**. Après une
+     restauration, les services peuvent mettre un moment à refonctionner.
+2. **Écran de consentement.** Ouvrez **Google Auth platform › Branding** (**Get Started**). Renseignez App name
+   et User support email, choisissez l'audience **External** (Internal exige une organisation Workspace),
+   indiquez une adresse de contact et acceptez la User Data Policy. Ensuite, dans **Audience** › **Test users**,
+   ajoutez le compte Gmail de la chaîne. Le statut reste **Testing**.
+   - Le mode **Personal** (aucune expiration, aucun écran « non validée ») n'est proposé que sur un nouveau projet
+     créé par l'assistant Personal. Ce choix est définitif.
+3. **Client OAuth.** Dans **Google Auth platform › Clients** › **Create Client**, choisissez le type **Desktop app**.
+   **Téléchargez le JSON tout de suite** : le secret n'est téléchargeable qu'à la création (ensuite, utilisez
+   **Add Secret**). Enregistrez-le à la racine du dépôt sous le nom `client_secret.json`. Ce fichier est ignoré par git.
+4. **Première autorisation.** Lancez `uv run fpv-uploader auth`. Le navigateur s'ouvre : choisissez le compte de la
+   chaîne et acceptez l'écran « application non validée » (c'est votre propre application). Le jeton est enregistré
+   dans `token.json`, lui aussi ignoré par git.
+5. **Playlist.** Lancez `uv run fpv-uploader playlists`, puis copiez l'ID de « Tiny Whoop Sessions » dans
+   `playlist_id` de `config.yaml`. La playlist doit être en tri **Manuel** dans YouTube Studio.
+6. **Mode Test.** L'application reste en mode Test : le refresh token expire 7 jours après chaque autorisation.
+   L'outil le détecte, rouvre le navigateur pour réautoriser, puis continue.
 
 ## Dépannage
 
