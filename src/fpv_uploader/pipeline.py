@@ -167,6 +167,9 @@ def run(
         _save_state(state_path, state)
         _finish_video(source, cfg.done_dir, rendered)
 
+    if dry_run:
+        out(f"Dry-run : {len(skipped)} vidéo(s) montée(s) dans {cfg.output_dir}, rien n'a été uploadé.")
+        return 0
     out(f"Vidéos uploadées ({len(uploaded)})")
     for record in uploaded:
         out(f"  - {record.title} — https://youtu.be/{record.youtube_id}")
