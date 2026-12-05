@@ -26,6 +26,11 @@ def _print_playlists(playlists: list[dict[str, str | int]]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Redirected output on Windows uses the ANSI code page by default.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(prog="fpv-uploader")
     parser.add_argument("--debug", action="store_true", help="Show the full traceback on error.")
     commands = parser.add_subparsers(dest="command", required=True)

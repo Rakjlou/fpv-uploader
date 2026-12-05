@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -78,3 +81,18 @@ def test_config_error_uses_stderr_and_debug_controls_traceback(
     assert output.out == ""
     assert "Copy config.example.yaml to config.yaml." in output.err
     assert ("Traceback" in output.err) is debug
+
+
+def test_redirected_config_error_uses_utf8(tmp_path: Path) -> None:
+    config = tmp_path / "missing-→.yaml"
+    result = subprocess.run(
+        [sys.executable, "-m", "fpv_uploader.cli", "render", "--config", str(config)],
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == b""
+    assert result.stderr.decode("utf-8").splitlines() == [
+        f"Configuration file missing ({config}). Copy config.example.yaml to config.yaml."
+    ]
