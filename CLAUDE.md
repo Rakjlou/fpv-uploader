@@ -21,7 +21,7 @@ uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-li
 
 Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
 
-The launchers at the root wrap `uv run fpv-uploader …`: `.cmd`/`.ps1` for Windows, `.command` for macOS. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
+The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.command` for macOS) open the TUI. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
 
 ## Architecture
 
