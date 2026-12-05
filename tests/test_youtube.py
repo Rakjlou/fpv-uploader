@@ -239,6 +239,20 @@ def playlist_item(playlist_id: str, title: str, privacy: str, *, count: int | No
     return item
 
 
+def test_playlist_titles_paginates() -> None:
+    items = FakeResource(
+        FakeRequest({"items": [{"snippet": {"title": "Flight #25"}}], "nextPageToken": "next"}),
+        FakeRequest({"items": [{"snippet": {"title": "Private video"}}, {"snippet": {"title": "Flight #30"}}]}),
+    )
+    client = YouTubeClient(FakeService(playlist_items=items))
+
+    assert client.playlist_titles("PL-id") == ["Flight #25", "Private video", "Flight #30"]
+    assert items.calls == [
+        {"part": "snippet", "playlistId": "PL-id", "maxResults": 50, "pageToken": token}
+        for token in (None, "next")
+    ]
+
+
 def test_list_my_playlists_paginates_and_preserves_optional_count() -> None:
     playlists = FakeResource(
         FakeRequest({"items": [playlist_item("PL-1", "Night Flights", "public", count=0)], "nextPageToken": "next"}),

@@ -41,7 +41,9 @@ For each source, the pipeline does this:
 5. Insert the video at playlist position 0.
 6. Move the source (or the whole flight folder) to `done/`.
 
-**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically right after the upload, then again after the playlist insert. A rerun finishes a half-done item: it does only the playlist insert, or only the move. `start_index` is read only when no state file exists.
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically right after the upload, then again after the playlist insert. A rerun finishes a half-done item: it does only the playlist insert, or only the move.
+
+**Flight numbering is shared across computers.** Right before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from every title in the target playlist, from the local records, and from numbers assigned earlier in the run, plus 1. `start_index` is only the floor. Dry runs never call YouTube, so their numbers are provisional.
 
 **Two render paths in `render.py`**:
 - Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.

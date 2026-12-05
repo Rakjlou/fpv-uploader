@@ -6,7 +6,7 @@ output_dir: output               # rendered files
 done_dir: done                   # processed sources
 state_file: state.json           # overridden by --state
 
-start_index: 25                  # used only when the state file is missing
+start_index: 25                  # first flight number when the playlist and local state have no numbered videos
 title_template: "Air75II - Flight #{n}"
 description_template: |
   Music:

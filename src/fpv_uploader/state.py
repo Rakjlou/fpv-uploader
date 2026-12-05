@@ -22,16 +22,15 @@ class VideoRecord:
 @dataclass
 class State:
     version: int = field(default=1, kw_only=True)
-    next_index: int
     audio_cursor: int
     videos: dict[str, VideoRecord] = field(default_factory=dict)
 
 
-def load_state(path: Path, start_index: int) -> tuple[State, bool]:
+def load_state(path: Path) -> State:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return State(next_index=start_index, audio_cursor=0), False
+        return State(audio_cursor=0)
     except (OSError, UnicodeError) as exc:
         raise FpvError(f"Cannot read state file {path}: {exc}") from exc
 
@@ -46,11 +45,10 @@ def load_state(path: Path, start_index: int) -> tuple[State, bool]:
     if type(version) is not int or version != 1:
         raise FpvError(f"Unknown state file version in {path}: {version!r}.")
 
-    next_index = data.get("next_index")
     audio_cursor = data.get("audio_cursor")
     records = data.get("videos")
-    if type(next_index) is not int or type(audio_cursor) is not int or not isinstance(records, dict):
-        raise FpvError(f"Invalid next_index, audio_cursor, or videos fields in state file {path}.")
+    if type(audio_cursor) is not int or not isinstance(records, dict):
+        raise FpvError(f"Invalid audio_cursor or videos fields in state file {path}.")
 
     videos: dict[str, VideoRecord] = {}
     for sha256, entry in records.items():
@@ -70,7 +68,7 @@ def load_state(path: Path, start_index: int) -> tuple[State, bool]:
             raise FpvError(message)
         videos[sha256] = record
 
-    return State(next_index=next_index, audio_cursor=audio_cursor, videos=videos), True
+    return State(audio_cursor=audio_cursor, videos=videos)
 
 
 def save_state(path: Path, state: State) -> None:

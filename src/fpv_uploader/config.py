@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,7 @@ class Config:
     done_dir: Path = Path("done")
     state_file: Path = Path("state.json")
 
-    start_index: int = 25
+    start_index: int = 25  # First flight number when the playlist and local state have no numbered videos.
     title_template: str = "Air75II - Flight #{n}"
     description_template: str = "Music:\n{tracklist}\n"
     tracklist_line: str = "- {title} — {artist}"
@@ -140,6 +141,16 @@ def render_title(cfg: Config, n: int) -> str:
     if "<" in title or ">" in title:
         raise ConfigError("The YouTube title contains a disallowed character (< or >).")
     return title
+
+
+def parse_title_number(cfg: Config, title: str) -> int | None:
+    pattern = "".join(
+        re.escape(literal) + (r"(\d+)" if field_name == "n" else "")
+        for literal, field_name, _, _ in Formatter().parse(cfg.title_template)
+    )
+    # Titles get edited by hand on YouTube, and missing one could reuse its flight number.
+    match = re.match(pattern, title, re.IGNORECASE)
+    return int(match[1]) if match and match.groups() else None
 
 
 def render_chapter_title(cfg: Config, k: int) -> str:

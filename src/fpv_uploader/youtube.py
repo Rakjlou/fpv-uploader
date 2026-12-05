@@ -3,7 +3,7 @@ import os
 import random
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -134,6 +134,16 @@ def _execute_read(request: HttpRequest, action: str) -> dict[str, Any]:
         raise FpvError(f"{action} failed on YouTube ({exc}).") from exc
 
 
+def _paged_items(make_request: Callable[[str | None], HttpRequest], action: str) -> Iterator[dict[str, Any]]:
+    page_token = None
+    while True:
+        page = _execute_read(make_request(page_token), action)
+        yield from page.get("items", [])
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            return
+
+
 class YouTubeClient:
     def __init__(self, service: Any, *, sleep: Callable[[float], None] = time.sleep) -> None:
         self._service = service
@@ -222,27 +232,34 @@ class YouTubeClient:
             raise FpvError("YouTube returned no playlist item ID after adding the video.")
         return response["id"]
 
+    def playlist_titles(self, playlist_id: str) -> list[str]:
+        items = _paged_items(
+            lambda page_token: self._service.playlistItems().list(
+                part="snippet", playlistId=playlist_id, maxResults=50, pageToken=page_token
+            ),
+            "Listing playlist items",
+        )
+        return [item["snippet"]["title"] for item in items]
+
     def list_my_playlists(self) -> list[dict[str, str | int]]:
-        playlists: list[dict[str, str | int]] = []
-        page_token = None
-        while True:
-            request = self._service.playlists().list(
+        items = _paged_items(
+            lambda page_token: self._service.playlists().list(
                 part="snippet,status,contentDetails", mine=True, maxResults=50, pageToken=page_token
-            )
-            page = _execute_read(request, "Listing playlists")
-            for item in page.get("items", []):
-                playlist = {
-                    "id": item["id"],
-                    "title": item["snippet"]["title"],
-                    "privacyStatus": item["status"]["privacyStatus"],
-                }
-                details = item.get("contentDetails", {})
-                if "itemCount" in details:
-                    playlist["itemCount"] = details["itemCount"]
-                playlists.append(playlist)
-            page_token = page.get("nextPageToken")
-            if not page_token:
-                return playlists
+            ),
+            "Listing playlists",
+        )
+        playlists: list[dict[str, str | int]] = []
+        for item in items:
+            playlist = {
+                "id": item["id"],
+                "title": item["snippet"]["title"],
+                "privacyStatus": item["status"]["privacyStatus"],
+            }
+            details = item.get("contentDetails", {})
+            if "itemCount" in details:
+                playlist["itemCount"] = details["itemCount"]
+            playlists.append(playlist)
+        return playlists
 
     def channel_title(self) -> str:
         request = self._service.channels().list(part="snippet", mine=True)

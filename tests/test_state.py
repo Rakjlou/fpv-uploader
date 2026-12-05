@@ -21,7 +21,6 @@ def state() -> State:
         uploaded_at="2026-11-28T17:00:00+01:00",
     )
     return State(
-        next_index=27,
         audio_cursor=2,
         videos={
             "a" * 64: record,
@@ -37,17 +36,21 @@ def state() -> State:
     )
 
 
-def test_load_state_uses_start_index_only_when_missing(tmp_path: Path) -> None:
+def test_load_state_defaults_when_missing(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
 
-    state, exists = load_state(path, start_index=25)
+    state = load_state(path)
 
-    assert state == State(next_index=25, audio_cursor=0)
-    assert exists is False
+    assert state == State(audio_cursor=0)
     assert not path.exists()
 
-    save_state(path, state)
-    assert load_state(path, start_index=99) == (state, True)
+
+def test_load_state_ignores_legacy_next_index(tmp_path: Path, state: State) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**asdict(state), "next_index": 27}), encoding="utf-8")
+
+    assert load_state(path) == state
+    assert path.exists()
 
 
 def test_state_round_trip(tmp_path: Path, state: State) -> None:
@@ -56,10 +59,13 @@ def test_state_round_trip(tmp_path: Path, state: State) -> None:
     save_state(path, state)
 
     raw = path.read_text(encoding="utf-8")
-    assert json.loads(raw) == asdict(state)
+    saved = json.loads(raw)
+    assert saved == asdict(state)
+    assert "next_index" not in saved
     assert '  "version": 1,' in raw.splitlines()
     assert "Echo © - Sound Waves.mp3" in raw
-    assert load_state(path, start_index=99) == (state, True)
+    assert load_state(path) == state
+    assert path.exists()
     assert list(path.parent.iterdir()) == [path]
 
 
@@ -69,7 +75,7 @@ def test_replace_failure_preserves_existing_state(
     path = tmp_path / "state.json"
     save_state(path, state)
     original = path.read_bytes()
-    updated = replace(state, next_index=28)
+    updated = replace(state, audio_cursor=3)
 
     def fail_replace(source: Path, destination: Path) -> None:
         assert source.parent == path.parent
@@ -92,7 +98,7 @@ def test_replace_failure_preserves_existing_state(
         ('{"version":', "Invalid JSON"),
         ('{"version": 2}', "Unknown state file version"),
         ('{"version": true}', "Unknown state file version"),
-        ('{"version": 1, "next_index": 25, "audio_cursor": 0, "videos": {"abc": {}}}', "Invalid video record"),
+        ('{"version": 1, "audio_cursor": 0, "videos": {"abc": {}}}', "Invalid video record"),
     ],
 )
 def test_load_rejects_corrupt_state(tmp_path: Path, content: str, message: str) -> None:
@@ -100,7 +106,7 @@ def test_load_rejects_corrupt_state(tmp_path: Path, content: str, message: str) 
     path.write_text(content, encoding="utf-8")
 
     with pytest.raises(FpvError, match=message):
-        load_state(path, start_index=25)
+        load_state(path)
 
     assert path.read_text(encoding="utf-8") == content
 

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fpv_uploader.config import Config, ConfigError, load_config, render_description, render_title
+from fpv_uploader.config import Config, ConfigError, load_config, parse_title_number, render_description, render_title
 
 
 def test_load_example(tmp_path: Path) -> None:
@@ -100,6 +100,30 @@ def test_title_character_limit() -> None:
     assert render_title(Config(title_template="©" * 100), 1) == "©" * 100
     with pytest.raises(ConfigError, match="100 characters"):
         render_title(Config(title_template="©" * 101), 1)
+
+
+def test_parse_title_number_with_default_template() -> None:
+    cfg = Config()
+
+    assert parse_title_number(cfg, "Air75II - Flight #25") == 25
+    assert parse_title_number(cfg, "Air75II - Flight #25 (reupload)") == 25
+    assert parse_title_number(cfg, "Air75II - Flight #47 - Acting on impulse") == 47
+    assert parse_title_number(cfg, "Air75II - flight #6") == 6
+    assert parse_title_number(cfg, "Air75II - Flight #55 - x") == 55
+    assert parse_title_number(cfg, "Other drone - Flight #3") is None
+    assert parse_title_number(cfg, "Private video") is None
+
+
+@pytest.mark.parametrize("template", ["Flight #{n:03d}", "Flight {{x}} #{n}", "Air75II. (Flight #{n})", "Flight #{n}1"])
+def test_parse_title_number_from_rendered_title(template: str) -> None:
+    cfg = Config(title_template=template)
+    assert parse_title_number(cfg, render_title(cfg, 7)) == 7
+
+
+def test_parse_title_number_matches_literal_characters() -> None:
+    cfg = Config(title_template="Air75II. (Flight #{n})")
+    assert parse_title_number(cfg, "Air75IIx (Flight #7)") is None
+    assert parse_title_number(Config(title_template="Flight"), "Flight") is None
 
 
 def test_description_utf8_byte_limit() -> None:

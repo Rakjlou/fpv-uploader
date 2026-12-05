@@ -1,13 +1,13 @@
 import math
 import random
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 
 from . import youtube
 from .chapters import build_chapters, format_chapters
-from .config import Config, render_chapter_title, render_description, render_title
+from .config import Config, parse_title_number, render_chapter_title, render_description, render_title
 from .console import ProgressFn, format_clock
 from .errors import FpvError
 from .media import is_hidden, media_duration, probe, resolve_binaries
@@ -112,6 +112,18 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     return renderer, format_chapters(chapters)
 
 
+def _next_index(cfg: Config, taken: Iterable[int], playlist_titles: Iterable[str]) -> int:
+    """Use the playlist as the shared source of truth for flight numbers across computers.
+
+    Local records count because videos with pending playlist additions are absent from the playlist.
+    ``taken`` also holds numbers assigned earlier in this run, including dry runs that write no records.
+    """
+    playlist_numbers = (
+        number for title in playlist_titles if (number := parse_title_number(cfg, title)) is not None
+    )
+    return max([cfg.start_index - 1, *taken, *playlist_numbers]) + 1
+
+
 def run(
     cfg: Config,
     *,
@@ -131,7 +143,8 @@ def run(
         for warning in warnings:
             out(f"Warning: {warning}")
     state_path = cfg.state_file if state_path is None else Path.cwd() / state_path
-    state, _ = load_state(state_path, cfg.start_index)
+    state = load_state(state_path)
+    taken = [record.index for record in state.videos.values()]
 
     client = None
     playlist_id = cfg.playlist_id or ""
@@ -140,6 +153,8 @@ def run(
             raise FpvError("Run `fpv-uploader playlists` and set playlist_id in config.yaml.")
         factory = youtube.connect if client_factory is None else client_factory
         client = factory(cfg)
+    else:
+        out("Dry-run flight numbers are provisional and use only local state and start_index.")
 
     videos, notes = discover(cfg)
     for note in notes:
@@ -176,8 +191,6 @@ def run(
             out(f"{label} → resuming playlist addition for {record.title}")
             rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
         else:
-            index = state.next_index
-            title = render_title(cfg, index)
             duration = _video_duration(ffprobe, source)
             timed_label = f"{label} ({format_clock(round(duration))})"
             overlay = None
@@ -188,19 +201,21 @@ def run(
             selected, cursor = pick(
                 cfg.audio_mode, tracks, duration, cfg.crossfade_seconds, rng, state.audio_cursor
             )
-            description = render_description(cfg, index, selected, chapters)
             rendered = render_video(
                 ffmpeg, ffprobe, source, selected, cfg, overlay=overlay, name=item.output_name,
                 progress=progress("Rendering", "frames") if progress and overlay is not None else None,
             )
 
+            index = _next_index(cfg, taken, client.playlist_titles(playlist_id) if client is not None else [])
+            taken.append(index)
+            title = render_title(cfg, index)
+            description = render_description(cfg, index, selected, chapters)
             out(f"{timed_label} → {title}")
             for track in selected:
                 out(f"  - {track.title} — {track.artist}")
             if client is None:
                 out(description)
                 out(f"Rendered video: {rendered}")
-                state.next_index += 1
                 state.audio_cursor = cursor
                 skipped.append(item.relative)
                 continue
@@ -216,7 +231,6 @@ def run(
                 uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
             )
             state.videos[digest] = record
-            state.next_index += 1
             state.audio_cursor = cursor
             _save_state(state_path, state)
             uploaded.append(record)
