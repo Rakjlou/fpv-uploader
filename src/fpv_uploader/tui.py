@@ -266,6 +266,7 @@ class TaskScreen(Screen):
 
 
 class FpvUploaderApp(App[None]):
+    TITLE = "FPV Uploader"
     AUTO_FOCUS = "Button"
     BINDINGS = [Binding("ctrl+c,ctrl+q", "quit", "Quit", show=False, priority=True)]
     CSS = """
