@@ -320,3 +320,47 @@ def test_already_done_source_is_only_moved_and_collisions_are_preserved(
     assert cfg.state_file.read_bytes() == saved
     assert retry.uploads == retry.playlist_calls == []
     assert "Vidéos déjà faites (1)" in messages
+
+
+def test_flight_folders_are_processed_and_archived(
+    cfg: Config, add_videos: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_videos("PICT1.AVI", "PICT2.AVI")
+    flight = cfg.videos_dir / "vol_a"
+    flight.mkdir()
+    (cfg.videos_dir / "PICT1.AVI").rename(flight / "PICT1.AVI")
+    (flight / "btfl_001.bbl").write_bytes(b"logs")
+    plain = cfg.videos_dir / "vol_b"
+    plain.mkdir()
+    (cfg.videos_dir / "PICT2.AVI").rename(plain / "PICT2.AVI")
+    prepared = []
+
+    def fake_prepare(ffmpeg, ffprobe, source, duration, config, out, progress):
+        prepared.append(source.relative)
+        return None, "0:00 Intro\n0:12 Vol 1\n0:30 Vol 2"
+
+    monkeypatch.setattr(pipeline, "_prepare_overlay", fake_prepare)
+    client = FakeYouTubeClient()
+    descriptions = []
+    upload = client.upload
+
+    def capture(path, title, description, privacy, config, progress=print):
+        descriptions.append(description)
+        return upload(path, title, description, privacy, config, progress)
+
+    client.upload = capture
+    messages: list[str] = []
+    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client,
+                        rng=random.Random(0), out=messages.append) == 0
+
+    assert prepared == ["vol_a/PICT1.AVI"]
+    assert [stem for stem, _, _ in client.uploads] == ["vol_a_PICT1", "vol_b_PICT2"]
+    assert "Chapitres :\n0:00 Intro\n0:12 Vol 1\n0:30 Vol 2" in descriptions[0]
+    assert "Chapitres" not in descriptions[1]
+    state, _ = load_state(cfg.state_file, cfg.start_index)
+    assert sorted(record.source for record in state.videos.values()) == ["vol_a/PICT1.AVI", "vol_b/PICT2.AVI"]
+    assert (cfg.done_dir / "vol_a" / "btfl_001.bbl").is_file()
+    assert (cfg.done_dir / "vol_a" / "PICT1.AVI").is_file()
+    assert (cfg.done_dir / "vol_b" / "PICT2.AVI").is_file()
+    assert list(cfg.videos_dir.iterdir()) == []
+    assert "[1/2] vol_a/PICT1.AVI (0:40) → Air75II - Flight #25" in messages

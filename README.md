@@ -41,12 +41,15 @@ options (`--dry-run`, `--unlisted`, `--state …`).
 | `uv run fpv-uploader run --dry-run` | Produit les MOV dans `output/` et affiche le titre, la durée, les morceaux et la description, sans appeler YouTube, déplacer les sources ni écrire l’état. |
 | `uv run fpv-uploader run` | Monte et publie les vidéos en mode public, puis les ajoute à la playlist. |
 | `uv run fpv-uploader run --unlisted --state test_state.json` | Publie en mode non répertorié avec un fichier d’état distinct. Les sources traitées sont déplacées dans `done/`. |
+| `uv run fpv-uploader import` | Importe un vol : télécharge la blackbox du drone branché en USB, copie la vidéo de la carte SD du DVR dans un nouveau dossier `videos/vol_…`, vérifie les copies, puis efface la vidéo de la carte et la flash du drone. `--keep` n’efface rien ; `--port COM4` et `--sd F:\` forcent la détection. |
 | `uv run fpv-uploader tracks sync` | Ajoute les nouveaux morceaux à `tracks.yaml` et conserve les entrées existantes. |
 | `uv run fpv-uploader auth` | Autorise ou renouvelle l’accès à YouTube si nécessaire et affiche la chaîne connectée. |
 | `uv run fpv-uploader playlists` | Liste les playlists du compte avec leur identifiant, leur titre, leur visibilité et leur nombre de vidéos. |
 
 ## Fonctionnement
 
+- **Sources.** Dans `videos/`, une vidéo seule est traitée telle quelle. Un dossier contenant **une** vidéo et des journaux blackbox (`.bbl`, `.bfl`) est un dossier de vol : la vidéo reçoit les panneaux de télémétrie. Un dossier sans journaux voit ses vidéos traitées normalement. Un dossier avec plusieurs vidéos et des journaux, ou des journaux sans vidéo, arrête tout avant le moindre traitement.
+- **Dossier de vol.** Les journaux sont décodés (doublons comme `btfl_all.bbl` ignorés ; ils doivent venir d’une seule mise sous tension du drone). La vidéo est synchronisée automatiquement en comparant le mouvement de l’image au gyroscope : recherche de tous les décalages possibles (vidéo démarrée avant ou après le drone) et de la dérive d’horloge, puis vérification par fenêtres de 10 s. Une synchronisation ambiguë ou incohérente est une erreur : la vidéo n’est pas produite. Le montage est réencodé en H.264 1920×1080 (libx264, reproductible) : vidéo 4:3 au centre, sticks et courbes POWER/SIGNAL à gauche, drone 3D, rotation, facteur de charge et moteurs à droite. Les chapitres YouTube (un par vol d’au moins 10 s, au moins 3) sont ajoutés à la description, à la place de `{chapters}` ou à la fin. Après publication, tout le dossier passe dans `done/`.
 - **Ordre.** Le tri naturel se fait sur les noms de fichiers, sans tenir compte de la casse ni des dates. Par exemple, `PICT2.AVI` passe avant `PICT10.AVI`.
 - **Numérotation.** `start_index` initialise le compteur quand le fichier d’état est absent. Dès sa création au premier upload réussi, le fichier d’état fait foi. Un index est consommé uniquement après un upload réussi.
 - **Bande-son.** `random` tire les morceaux au hasard en évitant les répétitions immédiates s’il y a plusieurs morceaux. `loop` suit l’ordre de `tracks.yaml` et reprend au morceau suivant grâce au curseur enregistré. Le montage applique un fondu enchaîné entre les morceaux et un fondu de sortie. FFmpeg copie le flux vidéo sans réencodage dans un MOV au format 4:3 par défaut, avec la nouvelle bande-son en AAC.
@@ -70,8 +73,11 @@ Un chemin relatif fourni à `--state` part du dossier courant.
 | `state_file` | `state.json` | Fichier d’état, remplaçable avec `--state`. |
 | `start_index` | `25` | Premier numéro si le fichier d’état est absent. |
 | `title_template` | `"Air75II - Flight #{n}"` | Gabarit du titre avec `{n}` pour le numéro de vol. |
-| `description_template` | `Musique :` suivi de `{tracklist}` à la ligne | Gabarit de la description avec `{tracklist}` et, si souhaité, `{n}`. |
+| `description_template` | `Musique :` suivi de `{tracklist}` à la ligne | Gabarit de la description avec `{tracklist}` et, si souhaité, `{n}` et `{chapters}`. |
 | `tracklist_line` | `"- {title} — {artist}"` | Gabarit d’une ligne de la liste des morceaux. |
+| `chapters_heading` | `"Chapitres :"` | Titre placé avant les chapitres (vide pour aucun). |
+| `chapter_intro` | `"Intro"` | Chapitre de 0:00 quand le premier vol commence après 10 s. |
+| `chapter_template` | `"Vol {k}"` | Titre d’un chapitre de vol, `{k}` étant son numéro. |
 | `audio_mode` | `random` | Sélection aléatoire (`random`) ou en boucle (`loop`). |
 | `crossfade_seconds` | `5` | Durée du fondu enchaîné en secondes. À `0`, les morceaux sont concaténés directement. |
 | `fade_out_seconds` | `3` | Durée du fondu de sortie en secondes, plafonnée à la moitié de la vidéo. |

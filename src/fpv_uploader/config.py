@@ -27,6 +27,9 @@ class Config:
     title_template: str = "Air75II - Flight #{n}"
     description_template: str = "Musique :\n{tracklist}\n"
     tracklist_line: str = "- {title} — {artist}"
+    chapters_heading: str = "Chapitres :"
+    chapter_intro: str = "Intro"
+    chapter_template: str = "Vol {k}"
 
     audio_mode: str = "random"
     crossfade_seconds: float = 5
@@ -124,8 +127,9 @@ def load_config(path: Path) -> Config:
         raise ConfigError("start_index doit être supérieur ou égal à 1.")
 
     _format_template(cfg.title_template, "title_template", n=cfg.start_index)
-    _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="")
+    _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="", chapters="")
     _format_template(cfg.tracklist_line, "tracklist_line", title="", artist="")
+    _format_template(cfg.chapter_template, "chapter_template", k=1)
     return cfg
 
 
@@ -138,14 +142,22 @@ def render_title(cfg: Config, n: int) -> str:
     return title
 
 
-def render_description(cfg: Config, n: int, tracks: Sequence[_Track]) -> str:
+def render_chapter_title(cfg: Config, k: int) -> str:
+    return _format_template(cfg.chapter_template, "chapter_template", k=k)
+
+
+def render_description(cfg: Config, n: int, tracks: Sequence[_Track], chapters: str = "") -> str:
+    """Description YouTube. Les chapitres vont à la place de {chapters}, ou à la fin si le gabarit ne l'utilise pas."""
     tracklist = "\n".join(
         _format_template(cfg.tracklist_line, "tracklist_line", title=track.title, artist=track.artist)
         for track in tracks
     )
+    block = f"{cfg.chapters_heading}\n{chapters}" if chapters and cfg.chapters_heading else chapters
     description = _format_template(
-        cfg.description_template, "description_template", n=n, tracklist=tracklist
+        cfg.description_template, "description_template", n=n, tracklist=tracklist, chapters=block
     )
+    if block and "{chapters}" not in cfg.description_template:
+        description = description.rstrip("\n") + "\n\n" + block + "\n"
     try:
         size = len(description.encode("utf-8"))
     except UnicodeEncodeError as exc:

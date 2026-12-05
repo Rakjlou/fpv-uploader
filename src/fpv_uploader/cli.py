@@ -5,6 +5,7 @@ from pathlib import Path
 
 from . import pipeline
 from .config import load_config
+from .console import progress
 from .errors import FpvError
 from .media import resolve_ffprobe
 from .tracks import sync_tracks
@@ -36,9 +37,14 @@ def main(argv: list[str] | None = None) -> int:
     track_commands = tracks.add_subparsers(dest="tracks_command", required=True)
     sync = track_commands.add_parser("sync", help="Ajouter les nouveaux morceaux au catalogue.")
 
+    importer = commands.add_parser("import", help="Importer un vol : vidéo de la carte SD et blackbox du drone.")
+    importer.add_argument("--keep", action="store_true", help="Ne rien effacer (carte SD et flash du drone).")
+    importer.add_argument("--port", metavar="COM", help="Port série du drone (détecté sinon).")
+    importer.add_argument("--sd", type=Path, metavar="LECTEUR", help="Racine de la carte SD (détectée sinon).")
+
     auth = commands.add_parser("auth", help="Autoriser l'accès à YouTube.")
     playlists = commands.add_parser("playlists", help="Lister les playlists YouTube.")
-    for command in (run, sync, auth, playlists):
+    for command in (run, importer, sync, auth, playlists):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FICHIER")
 
     try:
@@ -49,7 +55,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         if args.command == "run":
-            return pipeline.run(cfg, dry_run=args.dry_run, unlisted=args.unlisted, state_path=args.state)
+            return pipeline.run(cfg, dry_run=args.dry_run, unlisted=args.unlisted, state_path=args.state,
+                                progress=progress)
+        if args.command == "import":
+            from .importer import run_import
+
+            run_import(cfg, keep=args.keep, port=args.port, card=args.sd, progress=progress)
+            return 0
         if args.command == "auth":
             print(f"Connecté à la chaîne : {connect(cfg).channel_title()}")
             return 0

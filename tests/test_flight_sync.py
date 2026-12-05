@@ -1,0 +1,102 @@
+import numpy as np
+import pytest
+
+from fpv_uploader.chapters import build_chapters, format_chapters
+from fpv_uploader.console import format_clock
+from fpv_uploader.flightdata import Flight, throttle_lookup
+from fpv_uploader.overlay import OverlayRenderer
+from fpv_uploader.sync import ClockModel, SyncError, find_clock
+
+RATE = 800.0
+
+
+def make_flight(t0: float, duration: float, rng: np.random.Generator) -> Flight:
+    t = t0 + np.arange(0, duration, 1 / RATE)
+    # gyro lisse : bruit blanc filtré, quelques centaines de °/s
+    raw = rng.normal(size=(len(t), 3))
+    kernel = np.hanning(161)
+    gyro = np.stack([np.convolve(raw[:, k], kernel / kernel.sum(), "same") for k in range(3)], 1) * 2000
+    n = len(t)
+    return Flight(
+        t=t, gyro=gyro, sticks=np.tile([0.1, 0.5, -0.2, 0.3], (n, 1)), quat=np.zeros((n, 3)),
+        motor=np.full((n, 4), 0.4), rpm=np.full((n, 4), 20000.0), rate=np.abs(gyro).max(1),
+        gforce=np.ones(n), amps=np.full(n, 3.0), volts=np.linspace(4.1, 3.6, n), dbm=np.full(n, -50.0),
+    )
+
+
+def make_flow(flights: list[Flight], drift: float, offset: float, duration: float, rng: np.random.Generator):
+    times = np.arange(0, duration, 1 / 30)
+    times = times[rng.random(len(times)) > 0.15]  # images manquantes, comme le DVR
+    rows = []
+    for t0, t1 in zip(times[:-1], times[1:]):
+        a, b = t0 * (1 + drift) + offset, t1 * (1 + drift) + offset
+        motion = [np.nan] * 3
+        for f in flights:
+            if f.t[0] < a and b < f.t[-1]:
+                sel = (f.t >= a) & (f.t <= b)
+                mean = f.gyro[sel].mean(0)
+                dt = t1 - t0
+                motion = [-0.8 * mean[2] * dt, -0.6 * mean[1] * dt, -0.9 * mean[0] * dt]
+                motion = [m + rng.normal(0, 0.15 * abs(m) + 0.3) for m in motion]
+                break
+        else:
+            motion = list(rng.normal(0, 0.5, 3))
+        rows.append((t0, t1, motion[0], motion[1], motion[2]))
+    return np.array(rows)
+
+
+@pytest.fixture(scope="module")
+def scenario():
+    rng = np.random.default_rng(7)
+    flights = [make_flight(20, 40, rng), make_flight(75, 30, rng), make_flight(120, 35, rng)]
+    return flights, rng
+
+
+@pytest.mark.parametrize("offset", [12.3, -15.0])
+def test_find_clock_recovers_offset_and_drift(scenario, offset: float) -> None:
+    flights, rng = scenario
+    drift = 0.0019
+    flow = make_flow(flights, drift, offset, 160, rng)
+    model = find_clock(flow, flights, out=lambda _: None)
+    for v in (30.0, 80.0, 130.0):
+        assert abs(model.to_fc(v) - (v * (1 + drift) + offset)) < 0.012
+
+
+def test_find_clock_rejects_unrelated_video(scenario) -> None:
+    flights, rng = scenario
+    other = [make_flight(f.start, f.duration, np.random.default_rng(99)) for f in flights]
+    flow = make_flow(other, 0.0, 5.0, 160, rng)
+    with pytest.raises(SyncError):
+        find_clock(flow, flights, out=lambda _: None)
+
+
+def test_chapters_follow_youtube_rules(scenario) -> None:
+    flights, _ = scenario
+    clock = ClockModel(drift=0.0, offset=10.0)
+    chapters = build_chapters(flights, clock, 160, "Intro", lambda k: f"Vol {k}")
+    assert chapters == [(0, "Intro"), (10, "Vol 1"), (65, "Vol 2"), (110, "Vol 3")]
+    assert format_chapters(chapters).splitlines()[1] == "0:10 Vol 1"
+    # premier vol dès le début : il prend la place de l'intro
+    early = ClockModel(drift=0.0, offset=15.0)
+    assert build_chapters(flights, early, 160, "Intro", lambda k: f"Vol {k}")[0] == (0, "Vol 1")
+    # moins de 3 chapitres possibles : aucun chapitre
+    assert build_chapters(flights[:1], clock, 160, "Intro", lambda k: f"Vol {k}") == []
+    assert format_clock(3725) == "1:02:05"
+
+
+def test_overlay_is_deterministic_and_sized(scenario) -> None:
+    flights, _ = scenario
+    clock = ClockModel(drift=0.0, offset=10.0)
+    renderer = OverlayRenderer(flights, clock, duration=60.0)
+    assert renderer.n_frames == 1800
+    frame = renderer.render(900)
+    assert len(frame) == 1920 * 1080 * 3
+    assert renderer.render(900) == frame
+    assert renderer.render(0) != frame  # avant le premier vol : panneaux vides
+
+
+def test_throttle_lookup_matches_firmware_endpoints() -> None:
+    ys, xs = throttle_lookup({"thr_mid": "28", "thr_expo": "25", "thr_hover": "17"})
+    assert ys[0] == 1000 and ys[-1] == 2000 and len(ys) == 12
+    assert np.all(np.diff(ys) > 0)
+    assert throttle_lookup({"thr_mid": "50"}) is None

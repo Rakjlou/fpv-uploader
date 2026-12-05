@@ -6,6 +6,10 @@ dependencies = [
     "google-api-python-client>=2.202",
     "google-auth-oauthlib>=1.5",
     "google-auth>=2.63",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "pillow>=13.0.0",
+    "pyserial>=3.5",
     "pyyaml>=6",
 ]
 

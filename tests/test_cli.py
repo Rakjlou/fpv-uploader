@@ -8,7 +8,7 @@ from fpv_uploader.config import Config
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,tracks,auth,playlists}" in capsys.readouterr().out
+    assert "{run,tracks,import,auth,playlists}" in capsys.readouterr().out
 
 
 def test_invalid_arguments_return_error_code(capsys: pytest.CaptureFixture[str]) -> None:
@@ -22,7 +22,8 @@ def test_run_accepts_options_and_custom_config(
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None) -> int:
+    def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None, progress) -> int:
+        assert callable(progress)
         assert cfg.state_file == tmp_path / "state.json"
         assert dry_run and unlisted
         assert state_path == Path("other.json")

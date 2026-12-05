@@ -6,27 +6,18 @@ from datetime import datetime
 from pathlib import Path
 
 from . import youtube
-from .config import Config, render_description, render_title
+from .chapters import build_chapters, format_chapters
+from .config import Config, render_chapter_title, render_description, render_title
+from .console import ProgressFn, format_clock
 from .errors import FpvError
-from .media import media_duration, natural_key, probe, resolve_binaries
+from .media import media_duration, probe, resolve_binaries
 from .render import render_video
 from .soundtrack import pick
+from .sources import Source, discover, output_name
 from .state import State, VideoRecord, file_sha256, load_state, save_state
 from .tracks import load_tracks, validate_tracks
 
-
-def _list_videos(cfg: Config) -> list[Path]:
-    extensions = {extension.casefold() for extension in cfg.video_extensions}
-    try:
-        return sorted(
-            (
-                path for path in cfg.videos_dir.iterdir()
-                if path.suffix.casefold() in extensions and path.is_file()
-            ),
-            key=lambda path: natural_key(path.name),
-        )
-    except OSError as exc:
-        raise FpvError(f"Impossible de lire le dossier des vidéos {cfg.videos_dir} : {exc}") from exc
+ProgressFactory = Callable[[str, str], ProgressFn]
 
 
 def _video_duration(ffprobe: Path, source: Path) -> float:
@@ -47,23 +38,74 @@ def _save_state(path: Path, state: State) -> None:
         raise FpvError(f"Impossible d'écrire le fichier d'état {path} : {exc}") from exc
 
 
-def _finish_video(source: Path, done_dir: Path, rendered: Path | None = None) -> None:
+def _free_destination(directory: Path, name: str) -> Path:
+    destination = directory / name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    number = 1
+    while destination.exists() or destination.is_symlink():
+        destination = directory / f"{stem} ({number}){suffix}"
+        number += 1
+    return destination
+
+
+def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) -> None:
+    """Range la source traitée dans done/ : la vidéo seule, ou tout le dossier de vol."""
+    source, folder = item.video, item.folder
     try:
         done_dir.mkdir(parents=True, exist_ok=True)
-        destination = done_dir / source.name
-        suffix = 1
-        while destination.exists() or destination.is_symlink():
-            destination = done_dir / f"{source.stem} ({suffix}){source.suffix}"
-            suffix += 1
-        shutil.move(source, destination)
+        if folder is not None and item.logs:
+            shutil.move(folder, _free_destination(done_dir, folder.name))
+        elif folder is not None:
+            target = done_dir / folder.name
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.move(source, _free_destination(target, source.name))
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        else:
+            shutil.move(source, _free_destination(done_dir, source.name))
     except OSError as exc:
-        raise FpvError(f"Impossible de déplacer {source} dans {done_dir} : {exc}") from exc
+        raise FpvError(f"Impossible de déplacer {folder or source} dans {done_dir} : {exc}") from exc
 
     if rendered is not None:
         try:
             rendered.unlink(missing_ok=True)
         except OSError as exc:
             raise FpvError(f"Impossible de supprimer le montage {rendered} : {exc}") from exc
+
+
+def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: float, cfg: Config,
+                     out: Callable[[str], None], progress: ProgressFactory | None):
+    """Décode les journaux, synchronise la vidéo et prépare les panneaux et les chapitres."""
+    # imports différés : numpy, OpenCV et Pillow ne sont chargés que pour les dossiers de vol
+    from .flightdata import load_flights
+    from .overlay import FPS, OverlayRenderer
+    from .sync import compute_flow, find_clock, video_frame_times
+
+    out(f"  Journaux blackbox ({len(source.logs)} fichier(s))")
+    flights = load_flights(source.logs, out=out)
+    armed = sum(flight.duration for flight in flights)
+    out(f"    {len(flights)} vol(s), {armed:.0f} s armé au total")
+
+    out("  Synchronisation vidéo / blackbox")
+    pts = video_frame_times(ffprobe, source.video)
+    missing = round(duration * FPS) - len(pts)
+    out(f"    {len(pts)} images réelles dans la vidéo" + (f" ({missing} manquantes)" if missing > 0 else ""))
+    flow = compute_flow(ffmpeg, source.video, pts, progress("Flux optique", "img") if progress else None)
+    clock = find_clock(flow, flights, out=out)
+    start_note = "après" if clock.offset > 0 else "avant"
+    out(f"    → la vidéo a démarré {abs(clock.offset):.2f} s {start_note} le contrôleur de vol, "
+        f"dérive d'horloge {clock.drift * 1e3:+.2f} ms/s")
+
+    renderer = OverlayRenderer(flights, clock, duration, first_pts=float(pts[0]))
+    covered = renderer.covered_frames() / max(1, renderer.n_frames)
+    out(f"    données de vol affichées sur {covered * 100:.0f} % de la vidéo")
+    chapters = build_chapters(flights, clock, duration, cfg.chapter_intro, lambda k: render_chapter_title(cfg, k))
+    if chapters:
+        out(f"  Chapitres : {len(chapters)}")
+    else:
+        out("  Chapitres : aucun (il en faut au moins 3 de 10 s)")
+    out("  Rendu 1920x1080 avec télémétrie (H.264)")
+    return renderer, format_chapters(chapters)
 
 
 def run(
@@ -75,6 +117,7 @@ def run(
     client_factory: Callable[[Config], youtube.YouTubeClient] | None = None,
     rng: random.Random | None = None,
     out: Callable[[str], None] = print,
+    progress: ProgressFactory | None = None,
 ) -> int:
     ffmpeg, ffprobe = resolve_binaries(cfg)
     warnings: list[str] = []
@@ -94,7 +137,9 @@ def run(
         factory = youtube.connect if client_factory is None else client_factory
         client = factory(cfg)
 
-    videos = _list_videos(cfg)
+    videos, notes = discover(cfg)
+    for note in notes:
+        out(f"Note : {note}")
     if not videos:
         out(f"Aucune vidéo à traiter dans {cfg.videos_dir}.")
         return 0
@@ -104,39 +149,48 @@ def run(
     uploaded: list[VideoRecord] = []
     skipped: list[str] = []
     already_done: list[str] = []
-    for number, source in enumerate(videos, start=1):
+    for number, item in enumerate(videos, start=1):
+        source = item.video
         try:
             digest = file_sha256(source)
         except OSError as exc:
             raise FpvError(f"Impossible de lire la vidéo {source} : {exc}") from exc
 
-        label = f"[{number}/{len(videos)}] {source.name}"
+        label = f"[{number}/{len(videos)}] {item.relative}"
         record = state.videos.get(digest)
         if record is not None:
             if record.playlist_item_id:
                 out(f"{label} → déjà faite")
                 if client is not None:
-                    _finish_video(source, cfg.done_dir)
-                already_done.append(source.name)
+                    _finish_video(item, cfg.done_dir)
+                already_done.append(item.relative)
                 continue
             if client is None:
                 out(f"{label} → ajout à la playlist en attente")
-                skipped.append(source.name)
+                skipped.append(item.relative)
                 continue
             out(f"{label} → reprise de l'ajout à la playlist pour {record.title}")
-            rendered = cfg.output_dir / f"{Path(record.source).stem}.mov"
+            rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
         else:
             index = state.next_index
             title = render_title(cfg, index)
             duration = _video_duration(ffprobe, source)
+            timed_label = f"{label} ({format_clock(round(duration))})"
+            overlay = None
+            chapters = ""
+            if item.logs:
+                out(f"{timed_label} : dossier de vol")
+                overlay, chapters = _prepare_overlay(ffmpeg, ffprobe, item, duration, cfg, out, progress)
             selected, cursor = pick(
                 cfg.audio_mode, tracks, duration, cfg.crossfade_seconds, rng, state.audio_cursor
             )
-            description = render_description(cfg, index, selected)
-            rendered = render_video(ffmpeg, ffprobe, source, selected, cfg)
+            description = render_description(cfg, index, selected, chapters)
+            rendered = render_video(
+                ffmpeg, ffprobe, source, selected, cfg, overlay=overlay, name=item.output_name,
+                progress=progress("Rendu", "img") if progress and overlay is not None else None,
+            )
 
-            minutes, seconds = divmod(round(duration), 60)
-            out(f"{label} ({minutes}:{seconds:02d}) → {title}")
+            out(f"{timed_label} → {title}")
             for track in selected:
                 out(f"  - {track.title} — {track.artist}")
             if client is None:
@@ -144,12 +198,12 @@ def run(
                 out(f"Montage : {rendered}")
                 state.next_index += 1
                 state.audio_cursor = cursor
-                skipped.append(source.name)
+                skipped.append(item.relative)
                 continue
 
             youtube_id = client.upload(rendered, title, description, privacy, cfg, progress=out)
             record = VideoRecord(
-                source=source.name,
+                source=item.relative,
                 index=index,
                 title=title,
                 youtube_id=youtube_id,
@@ -165,7 +219,7 @@ def run(
 
         record.playlist_item_id = client.add_to_playlist_top(playlist_id, record.youtube_id)
         _save_state(state_path, state)
-        _finish_video(source, cfg.done_dir, rendered)
+        _finish_video(item, cfg.done_dir, rendered)
 
     if dry_run:
         out(f"Dry-run : {len(skipped)} vidéo(s) montée(s) dans {cfg.output_dir}, rien n'a été uploadé.")

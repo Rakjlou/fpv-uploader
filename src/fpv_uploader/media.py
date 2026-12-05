@@ -45,17 +45,21 @@ def count_video_packets(ffprobe: Path, path: Path) -> int:
         raise FpvError(f"Nombre de paquets vidéo ffprobe indisponible pour {path}.") from exc
 
 
-def _probe_json(ffprobe: Path, path: Path, options: list[str]) -> dict[str, Any]:
-    command = [ffprobe, "-v", "error", *options, "-of", "json", path]
+def run_ffprobe(ffprobe: Path, path: Path, options: list[str], output_format: str) -> str:
+    command = [ffprobe, "-v", "error", *options, "-of", output_format, path]
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
     except subprocess.CalledProcessError as exc:
         raise FpvError(f"ffprobe a échoué pour {path} (code {exc.returncode}) : {exc.stderr.strip()}") from exc
     except OSError as exc:
         raise FpvError(f"Impossible de lancer ffprobe ({ffprobe}) : {exc}") from exc
+    return result.stdout
 
+
+def _probe_json(ffprobe: Path, path: Path, options: list[str]) -> dict[str, Any]:
+    stdout = run_ffprobe(ffprobe, path, options, "json")
     try:
-        info = json.loads(result.stdout)
+        info = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise FpvError(f"Réponse JSON de ffprobe invalide pour {path} : {exc}") from exc
     if not isinstance(info, dict):
