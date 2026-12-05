@@ -76,7 +76,7 @@ def _youtube_status(cfg: Config) -> str:
 
 
 class HomeScreen(Screen):
-    BINDINGS = [Binding("r", "refresh_status", "Refresh")]
+    BINDINGS = [Binding("r,R", "refresh_status", "Refresh")]
 
     def __init__(self, config_path: Path) -> None:
         super().__init__()
@@ -88,6 +88,7 @@ class HomeScreen(Screen):
         with Horizontal(classes="actions"):
             for name, (label, _) in MENUS.items():
                 yield Button(label, id=name, action=f"app.open_menu({name!r})")
+            yield Button("Refresh", id="refresh", action="screen.refresh_status")
             yield Button("Quit", id="quit", action="app.quit")
         yield Static("R to refresh · Ctrl+Q to quit", classes="hint")
 

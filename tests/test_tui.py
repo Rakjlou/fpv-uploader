@@ -135,6 +135,27 @@ def test_log_preserves_long_lines_and_unterminated_output(local_config: Path) ->
     asyncio.run(drive())
 
 
+@pytest.mark.parametrize("key", [None, "R"], ids=["button", "shift-r"])
+def test_home_refresh_updates_drone_status(
+    local_config: Path, monkeypatch: pytest.MonkeyPatch, key: str | None
+) -> None:
+    ports: list[str] = []
+    monkeypatch.setattr(msp, "stm32_ports", lambda: ports)
+
+    async def drive() -> None:
+        app, _ = _app(local_config)
+        async with app.run_test() as pilot:
+            assert "Drone: not detected" in _text(app, "#home-status")
+            ports.append("/dev/ttyACM0")
+            if key is None:
+                await pilot.click("#refresh")
+            else:
+                await pilot.press(key)
+            assert "Drone: detected" in _text(app, "#home-status")
+
+    asyncio.run(drive())
+
+
 def test_home_can_refresh_after_missing_config(local_config: Path) -> None:
     local_config.unlink()
 
@@ -144,6 +165,7 @@ def test_home_can_refresh_after_missing_config(local_config: Path) -> None:
             assert "Configuration file missing" in _text(app, "#home-status")
             for name in ("import", "publish", "tools"):
                 assert app.screen.query_one(f"#{name}", Button).disabled
+            assert not app.screen.query_one("#refresh", Button).disabled
             assert not app.screen.query_one("#quit", Button).disabled
             assert not commands
 
