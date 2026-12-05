@@ -16,15 +16,26 @@ from .blackbox import BlackboxError, decode_file
 from .config import Config
 from .console import ProgressFn
 from .errors import FpvError
-from .media import natural_key
+from .media import is_hidden, natural_key
 from .msp import Msp, MspError, find_flight_controller
 from .state import file_sha256
 
 COPY_CHUNK = 4 * 1024 * 1024
 DRIVE_REMOVABLE = 2
+MACOS_VOLUMES = Path("/Volumes")
 
 
 def _removable_roots() -> list[Path]:
+    """Find card candidates for the DVR layout DCIM/100DSCIM/PICTxxxx.AVI.
+
+    macOS mounts every volume under /Volumes. The boot volume also appears there, as a symlink to /, and
+    is_mount() is False for symlinks (os.path.ismount checks lstat first), so it skips the system disk.
+    """
+    if sys.platform == "darwin":
+        try:
+            return [entry for entry in MACOS_VOLUMES.iterdir() if entry.is_mount()]
+        except OSError:
+            return []
     if sys.platform != "win32":
         return []
     import ctypes
@@ -47,7 +58,8 @@ def find_dvr_videos(cfg: Config, card: Path | None = None) -> tuple[Path, list[P
         try:
             if not dcim.is_dir():
                 continue
-            videos = sorted((p for p in dcim.rglob("*") if p.is_file() and p.suffix.casefold() in extensions),
+            videos = sorted((p for p in dcim.rglob("*")
+                             if not is_hidden(p) and p.is_file() and p.suffix.casefold() in extensions),
                             key=lambda p: natural_key(str(p.relative_to(root))))
         except OSError:
             continue

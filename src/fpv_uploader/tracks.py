@@ -9,7 +9,7 @@ import yaml
 
 from .config import Config
 from .errors import FpvError
-from .media import media_duration, probe
+from .media import is_hidden, media_duration, probe
 
 
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".flac", ".ogg"}
@@ -77,7 +77,8 @@ def load_tracks(cfg: Config) -> list[Track]:
 def _audio_files(directory: Path) -> list[Path]:
     try:
         return sorted(
-            (path for path in directory.iterdir() if path.suffix.lower() in AUDIO_EXTENSIONS and path.is_file()),
+            (path for path in directory.iterdir()
+             if not is_hidden(path) and path.suffix.lower() in AUDIO_EXTENSIONS and path.is_file()),
             key=lambda path: path.name,
         )
     except OSError as exc:

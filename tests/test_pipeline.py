@@ -364,3 +364,30 @@ def test_flight_folders_are_processed_and_archived(
     assert (cfg.done_dir / "flight_b" / "PICT2.AVI").is_file()
     assert list(cfg.videos_dir.iterdir()) == []
     assert "[1/2] flight_a/PICT1.AVI (0:40) → Air75II - Flight #25" in messages
+
+
+def test_finish_video_removes_folder_left_with_only_finder_metadata(tmp_path: Path) -> None:
+    folder = tmp_path / "videos" / "session"
+    folder.mkdir(parents=True)
+    video = folder / "PICT0001.AVI"
+    video.write_bytes(b"video")
+    (folder / ".DS_Store").write_bytes(b"finder")
+    done_dir = tmp_path / "done"
+
+    pipeline._finish_video(pipeline.Source(video, folder), done_dir)
+
+    assert not folder.exists()
+    assert (done_dir / "session" / "PICT0001.AVI").read_bytes() == b"video"
+
+
+def test_finish_video_keeps_folder_with_remaining_videos(tmp_path: Path) -> None:
+    folder = tmp_path / "videos" / "session"
+    folder.mkdir(parents=True)
+    video = folder / "PICT0001.AVI"
+    video.write_bytes(b"video")
+    (folder / "PICT0002.AVI").write_bytes(b"next")
+    (folder / ".DS_Store").write_bytes(b"finder")
+
+    pipeline._finish_video(pipeline.Source(video, folder), tmp_path / "done")
+
+    assert sorted(p.name for p in folder.iterdir()) == [".DS_Store", "PICT0002.AVI"]

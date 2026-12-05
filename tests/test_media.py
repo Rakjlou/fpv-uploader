@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,9 +29,16 @@ def test_resolve_binaries_prefers_path_and_falls_back_to_config(
     assert resolve_binaries(cfg) == (ffmpeg_on_path, config_ffprobe)
 
 
-def test_resolve_binaries_reports_missing_executable(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("platform, install", [
+    ("win32", "winget install --id Gyan.FFmpeg -e"),
+    ("darwin", "brew install ffmpeg"),
+])
+def test_resolve_binaries_reports_missing_executable(
+    monkeypatch: pytest.MonkeyPatch, platform: str, install: str
+) -> None:
     monkeypatch.setattr(shutil, "which", lambda _: None)
-    with pytest.raises(FpvError, match="winget install --id Gyan.FFmpeg -e"):
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(FpvError, match=install):
         resolve_binaries(Config())
 
 

@@ -1,6 +1,6 @@
 # fpv-uploader
 
-This Windows command-line tool replaces the audio in FPV DVR videos with tracks from `tracks/`.\
+This command-line tool for Windows and macOS replaces the audio in FPV DVR videos with tracks from `tracks/`.\
 It numbers flights and publishes the videos to YouTube.\
 Each new video goes at the top of the configured playlist, "Tiny Whoop Sessions" for this project.
 
@@ -27,26 +27,52 @@ Each new video goes at the top of the configured playlist, "Tiny Whoop Sessions"
    copy config.example.yaml config.yaml
    ```
 
+## macOS installation
+
+1. Install uv and FFmpeg with Homebrew.
+
+   ```sh
+   brew install uv ffmpeg
+   ```
+
+   uv automatically installs a compatible version of Python (3.12 or later) if needed.
+
+2. In a new terminal, check FFmpeg with `ffmpeg -version`.
+   If FFmpeg or ffprobe is missing from `PATH`, set `ffmpeg_path` or `ffprobe_path` to the path
+   of its executable in the configuration file you create in the next step.
+
+3. From the repository root, install the dependencies and create the local configuration.
+
+   ```sh
+   uv sync
+   cp config.example.yaml config.yaml
+   ```
+
 ## Usage
 
 Put source videos in `videos/` and tracks from the YouTube Audio Library in `tracks/`.
 To publish videos, set `playlist_id` and set up YouTube access.
 
-Double-click **`upload.cmd`** (the window stays open when it finishes), or run `.\upload.ps1`
-from PowerShell. Both run `uv run fpv-uploader run` from the project folder and accept the same
+Double-click **`upload.cmd`** on Windows (the window stays open when it finishes), or run `.\upload.ps1`
+from PowerShell. On macOS, double-click **`upload.command`** in Finder, or run `./upload.command`
+from Terminal. These run `uv run fpv-uploader run` from the project folder and accept the same
 options (`--dry-run`, `--unlisted`, `--state …`).
 
-**`import.cmd`** runs `fpv-uploader import` (with options `--keep`, `--port`, and `--sd`).
-**`import-upload.cmd`** runs both commands. It imports the flight, tells you when you can unplug the drone,
+**`import.cmd`** (Windows) / **`import.command`** (macOS) runs `fpv-uploader import`
+(with options `--keep`, `--port`, and `--sd`).
+**`import-upload.cmd`** (Windows) / **`import-upload.command`** (macOS) runs both commands.
+It imports the flight, tells you when you can unplug the drone,
 and waits for you to press Enter before editing and uploading. Options such as `--unlisted` apply to the upload.
 If the import fails, nothing is uploaded.
+
+The macOS launchers keep the Terminal window open until you press Enter, whether the command succeeds or fails.
 
 | Command | What it does |
 | --- | --- |
 | `uv run fpv-uploader run --dry-run` | Renders MOV files in `output/` and shows the title, duration, tracks, and description. It makes no calls to YouTube, leaves the sources in place, and writes no state file. |
 | `uv run fpv-uploader run` | Renders and publishes the videos as public, then adds them to the playlist. |
 | `uv run fpv-uploader run --unlisted --state test_state.json` | Publishes videos as unlisted and uses a separate state file. Moves processed sources to `done/`. |
-| `uv run fpv-uploader import` | Downloads the blackbox logs from the USB-connected drone and copies the video from the DVR's SD card to a new `videos/flight_<timestamp>` folder. It verifies both copies, then deletes the video from the SD card and erases the drone's blackbox flash. `--keep` preserves both originals. Use `--port COM4` and `--sd F:\` to override auto-detection. |
+| `uv run fpv-uploader import` | Downloads the blackbox logs from the USB-connected drone and copies the video from the DVR's SD card to a new `videos/flight_<timestamp>` folder. It verifies both copies, then deletes the video from the SD card and erases the drone's blackbox flash. `--keep` preserves both originals. Override auto-detection with `--port COM4` / `--port /dev/cu.usbmodem…` and `--sd F:\` / `--sd /Volumes/<name>` (Windows / macOS). |
 | `uv run fpv-uploader tracks sync` | Adds new tracks to `tracks.yaml` and preserves existing entries. |
 | `uv run fpv-uploader auth` | Authorizes or renews YouTube access as needed and shows the connected channel. |
 | `uv run fpv-uploader playlists` | Lists the account's playlists with their IDs, titles, visibility, and video counts. |

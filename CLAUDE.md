@@ -20,7 +20,7 @@ uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-li
 
 Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
 
-The `.cmd`/`.ps1` launchers at the root are Windows wrappers around `uv run fpv-uploader …`. `.gitattributes` forces CRLF on them; every other file uses LF.
+The launchers at the root wrap `uv run fpv-uploader …`: `.cmd`/`.ps1` for Windows, `.command` for macOS. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
 
 ## Architecture
 
@@ -54,7 +54,7 @@ For each source, the pipeline does this:
 - `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
 
 **`import` (`importer.py` + `msp.py`)**:
-1. Finds the flight controller over USB serial (MSP v2, VID 0483/PID 5740) and the DVR SD card (`DCIM/…/PICTxxxx.AVI`). `_removable_roots()` is Windows-only for now; `--sd` overrides it.
+1. Finds the flight controller over USB serial (MSP v2, VID 0483/PID 5740) and the DVR SD card (`DCIM/…/PICTxxxx.AVI`). `_removable_roots()` checks Windows drive letters or macOS `/Volumes`; `--sd` overrides it.
 2. Creates `videos/flight_<timestamp>/`.
 3. Downloads the blackbox flash and copies the video, checking each copy against its SHA-256.
 4. Only then deletes the video from the card and erases the flash, unless `--keep` is given.

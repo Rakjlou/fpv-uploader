@@ -43,6 +43,25 @@ def test_discover_files_and_flight_folders(tmp_path: Path) -> None:
     assert output_name("flight_b/PICT0001.AVI") == "flight_b_PICT0001"
 
 
+def test_discover_ignores_hidden_entries(tmp_path: Path) -> None:
+    cfg = make_cfg(tmp_path)
+    touch(cfg.videos_dir / "._PICT0001.AVI")
+    touch(cfg.videos_dir / ".DS_Store")
+    touch(cfg.videos_dir / ".flight" / "blackbox.bbl")
+    folder = cfg.videos_dir / "flight"
+    video = touch(folder / "PICT0001.AVI")
+    log = touch(folder / "blackbox.bbl")
+    touch(folder / "._PICT0001.AVI")
+    touch(folder / "._blackbox.bbl")
+    touch(folder / ".DS_Store")
+    (folder / ".metadata").mkdir()
+
+    sources, notes = discover(cfg)
+
+    assert [(s.video, s.folder, s.logs) for s in sources] == [(video, folder, [log])]
+    assert notes == []
+
+
 @pytest.mark.parametrize("videos", [0, 2])
 def test_discover_rejects_inconsistent_flight_folder(tmp_path: Path, videos: int) -> None:
     cfg = make_cfg(tmp_path)
@@ -61,6 +80,44 @@ def test_description_places_chapters() -> None:
     cfg.description_template = "{chapters}\n---\n{tracklist}"
     assert render_description(cfg, 25, [], "0:00 Intro").startswith("Chapters:\n0:00 Intro\n---")
     assert render_description(cfg, 25, []) == "\n---\n"
+
+
+def test_macos_removable_roots_excludes_system_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volumes = tmp_path / "Volumes"
+    card = volumes / "DVR"
+    card.mkdir(parents=True)
+    (volumes / "folder").mkdir()
+    try:
+        (volumes / "Macintosh HD").symlink_to("/", target_is_directory=True)
+    except OSError:
+        pytest.skip("Creating symlinks is not permitted on this system.")
+    # Temporary folders are not mount points: simulate the card's mount, keep the real check for the rest.
+    is_mount = Path.is_mount
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == card or is_mount(path))
+    monkeypatch.setattr(importer.sys, "platform", "darwin")
+    monkeypatch.setattr(importer, "MACOS_VOLUMES", volumes)
+
+    assert importer._removable_roots() == [card]
+
+
+def test_macos_removable_roots_missing_volumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(importer.sys, "platform", "darwin")
+    monkeypatch.setattr(importer, "MACOS_VOLUMES", tmp_path / "missing")
+
+    assert importer._removable_roots() == []
+
+
+def test_find_dvr_videos_ignores_hidden_files(tmp_path: Path) -> None:
+    card = tmp_path / "card"
+    video = touch(card / "DCIM" / "100DSCIM" / "PICT0001.AVI")
+    touch(video.with_name("._PICT0001.AVI"))
+    touch(video.parent / ".DS_Store")
+
+    assert importer.find_dvr_videos(Config(), card) == (card, [video])
 
 
 # ------------------------------------------------------------------------------------------- MSP and import

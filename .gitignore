@@ -17,3 +17,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 pytest-cache-files-*/
+
+# macOS
+.DS_Store

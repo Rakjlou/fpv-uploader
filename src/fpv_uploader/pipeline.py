@@ -10,7 +10,7 @@ from .chapters import build_chapters, format_chapters
 from .config import Config, render_chapter_title, render_description, render_title
 from .console import ProgressFn, format_clock
 from .errors import FpvError
-from .media import media_duration, probe, resolve_binaries
+from .media import is_hidden, media_duration, probe, resolve_binaries
 from .render import render_video
 from .soundtrack import pick
 from .sources import Source, discover, output_name
@@ -59,7 +59,11 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
             target = done_dir / folder.name
             target.mkdir(parents=True, exist_ok=True)
             shutil.move(source, _free_destination(target, source.name))
-            if not any(folder.iterdir()):
+            # Finder leaves .DS_Store behind: hidden metadata alone must not keep an emptied folder in videos/.
+            leftovers = list(folder.iterdir())
+            if all(is_hidden(path) and path.is_file() for path in leftovers):
+                for path in leftovers:
+                    path.unlink()
                 folder.rmdir()
         else:
             shutil.move(source, _free_destination(done_dir, source.name))

@@ -2,11 +2,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from .config import Config
 from .errors import FpvError
+
+
+def is_hidden(path: Path) -> bool:
+    # macOS metadata such as AppleDouble files and .DS_Store is not media.
+    return path.name.startswith(".")
 
 
 def natural_key(name: str) -> list[str | int]:
@@ -19,7 +25,8 @@ def _resolve_binary(name: str, configured_path: Path | None) -> Path:
         return Path(found)
     if configured_path is not None and configured_path.is_file():
         return configured_path
-    raise FpvError(f"{name} not found. To install FFmpeg, run winget install --id Gyan.FFmpeg -e")
+    install = "brew install ffmpeg" if sys.platform == "darwin" else "winget install --id Gyan.FFmpeg -e"
+    raise FpvError(f"{name} not found. To install FFmpeg, run {install}")
 
 
 def resolve_binaries(cfg: Config) -> tuple[Path, Path]:

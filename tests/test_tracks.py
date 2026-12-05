@@ -74,6 +74,15 @@ def test_validate_lists_every_file_without_entry(cfg: Config, catalog: list[Trac
     assert "fpv-uploader tracks sync" in message
 
 
+def test_validate_ignores_hidden_audio_files(tmp_path: Path, catalog: list[Track]) -> None:
+    cfg = Config(tracks_dir=tmp_path)
+    track = replace(catalog[0], file="song.mp3")
+    for name in ("song.mp3", "._song.mp3", ".DS_Store"):
+        (tmp_path / name).touch()
+
+    assert validate_tracks(cfg, [track]) == [track]
+
+
 def test_validate_reports_bad_license(cfg: Config, catalog: list[Track]) -> None:
     catalog[0] = replace(catalog[0], license="cc-by")
 

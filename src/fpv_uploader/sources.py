@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .config import Config
 from .errors import FpvError
-from .media import natural_key
+from .media import is_hidden, natural_key
 
 BLACKBOX_EXTENSIONS = (".bbl", ".bfl")
 
@@ -43,6 +43,8 @@ def discover(cfg: Config) -> tuple[list[Source], list[str]]:
     notes: list[str] = []
     errors: list[str] = []
     for entry in entries:
+        if is_hidden(entry):
+            continue
         if entry.is_file():
             if entry.suffix.casefold() in extensions:
                 sources.append(Source(entry))
@@ -50,7 +52,8 @@ def discover(cfg: Config) -> tuple[list[Source], list[str]]:
         if not entry.is_dir():
             continue
         try:
-            children = sorted(entry.iterdir(), key=lambda path: natural_key(path.name))
+            children = sorted((p for p in entry.iterdir() if not is_hidden(p)),
+                              key=lambda path: natural_key(path.name))
         except OSError as exc:
             raise FpvError(f"Cannot read folder {entry}: {exc}") from exc
         videos = [p for p in children if p.is_file() and p.suffix.casefold() in extensions]
