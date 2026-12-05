@@ -132,6 +132,8 @@ def _track_from_file(path: Path, ffprobe: Path) -> Track:
     if not math.isfinite(duration) or duration <= 0:
         raise TracksError(f"Durée ffprobe invalide pour {path.name}.")
 
+    # Les MP3 de la Bibliothèque audio YouTube sont dépourvus de tags ID3.
+    # Le nom « Titre - Artiste.mp3 » fournit ces valeurs en l'absence de tags.
     title, _, artist = path.stem.partition(" - ")
     tags = {key.lower(): value for key, value in info["format"].get("tags", {}).items()}
     return Track(

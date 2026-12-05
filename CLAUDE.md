@@ -1,0 +1,111 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It was developed on Windows and is being ported to macOS. The README (in French) is the user documentation.
+
+## Commands
+
+```sh
+uv sync                                   # install deps (Python ≥ 3.12, uv-managed)
+uv run pytest -q                          # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
+uv run pytest tests/test_pipeline.py::test_name   # single test
+uv run fpv-uploader run --dry-run --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
+uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
+uv run fpv-uploader tracks sync | auth | playlists
+uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
+```
+
+Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
+
+The `.cmd`/`.ps1` launchers at the root are Windows wrappers around `uv run fpv-uploader …`. `.gitattributes` forces CRLF on them; every other file uses LF.
+
+## Architecture
+
+`cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
+
+**`run` (`pipeline.py`)**:
+- `sources.discover` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`, never by file date).
+- A lone video is a plain source.
+- A folder holding exactly one video plus `.bbl`/`.bfl` logs is a **flight folder**, which gets the telemetry overlay.
+- A folder of videos without logs is processed as plain videos.
+- Ambiguous folders (several videos with logs, or logs without a video) abort the run before any processing.
+
+For each source, the pipeline does this:
+1. SHA-256 lookup in the state file (`state.py`).
+2. Pick tracks (`soundtrack.py`, either `random` or `loop` with a persisted cursor).
+3. Render (`render.py`).
+4. Upload (`youtube.py`).
+5. Insert the video at playlist position 0.
+6. Move the source (or the whole flight folder) to `done/`.
+
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically right after the upload, then again after the playlist insert. A rerun finishes a half-done item: it does only the playlist insert, or only the move. `start_index` is read only when no state file exists.
+
+**Two render paths in `render.py`**:
+- Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.
+- Flight folders: `OverlayRenderer` (`overlay.py`, Pillow + numpy, Barlow font in `assets/`) generates raw RGB 1920×1080 frames. Python pipes them to ffmpeg's stdin, ffmpeg overlays the scaled 4:3 video, and libx264 encodes the result. The output is meant to be deterministic on a given machine.
+
+**Telemetry chain for flight folders**:
+- `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
+- `flightdata.py` turns the decoded logs into `Flight` arrays. It dedupes logs (for example `btfl_all.bbl` repeats the per-flight files), and all logs must come from a single power-on.
+- `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, then a refinement step, then checks 10 s windows. The thresholds are module constants. Any doubtful sync raises `SyncError`, and no video is produced: never relax this into a silent fallback.
+- `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
+
+**`import` (`importer.py` + `msp.py`)**:
+1. Finds the flight controller over USB serial (MSP v2, VID 0483/PID 5740) and the DVR SD card (`DCIM/…/PICTxxxx.AVI`). `_removable_roots()` is Windows-only for now; `--sd` overrides it.
+2. Creates `videos/vol_<timestamp>/`.
+3. Downloads the blackbox flash and copies the video, checking each copy against its SHA-256.
+4. Only then deletes the video from the card and erases the flash, unless `--keep` is given.
+5. If anything fails before the wipe, it removes the incomplete folder so it cannot block the next `run`.
+
+**YouTube (`youtube.py`)**: OAuth desktop flow using `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. On a `RefreshError` the tool reopens the browser flow by itself. Tests mock the whole API: no test touches the network.
+
+## Working method
+
+**Claude (Opus) supervises, Codex writes the code.** All code, including tests and fixes found in review, is written by Codex, not by Claude. Claude scopes each change and writes the brief for Codex. When Codex is done, Claude reads its diff, runs the tests and checks the result against the real use case. If something is wrong, Claude sends it back to Codex with a precise correction brief instead of editing the code itself. Claude does not accept a change it has not reviewed.
+
+To call Codex, write the brief to a file in the scratchpad, then run it non-interactively from the repo root:
+
+```sh
+codex exec -m gpt-6.2-sol -s workspace-write -C <repo> -o <scratchpad>/codex-out.md - < <scratchpad>/brief.md
+```
+
+The brief states the exact scope, the files to touch, what not to touch, "run `uv run pytest -q`" and "do not commit". `-o` saves Codex's final summary to a file.
+
+**Verify before using.** Check every external API, ffmpeg option or library call against its official docs (or `ffmpeg -h`, or by introspecting the installed package) before using it. Record the non-obvious reason in a comment next to the code, as in `render.py` and `youtube.py`.
+
+**Principles, in priority order:**
+- **DRY:** one source of truth for each rule. Before adding a helper, look for an existing one in `media.py`, `config.py`, `console.py` or another module.
+- **KISS:** the smallest design that works. No plugins, no abstractions "for later", no new dependency unless it pays for itself.
+- **Literate programming:** the code explains *why*. Each module opens with a docstring that tells its approach, as `sync.py` does. Thresholds are named constants with their unit and meaning. Comments are in French.
+
+**`/simplify` is mandatory before committing** after any session that changed a substantial amount of code. It is not needed for doc-only changes or small tweaks. `/simplify` applies its fixes on its own. Claude reviews those fixes like any Codex diff.
+
+### Codex models: Sol 6.1 vs Sol 6.2
+
+Pick the model per task. Status as of December 2026, so recheck it when a new version comes out.
+
+| | GPT-6.2 Sol (`gpt-6.2-sol`) | GPT-6.1 Sol |
+| --- | --- | --- |
+| Official positioning | "Efficient and versatile model for everyday work", built for multistep agentic workflows. OpenAI says it nearly matches 6.2 Astra on merge-ready changes at about 1/5 of the cost. API price: $2 / $10 per MTok. | The previous generation. OpenAI published no direct comparison with 6.2 Sol. |
+| Reported strengths | Finds issues across the whole project in one pass. Uses fewer tokens than 6.1: 1.2× to 2.5× fewer depending on the task, on one community benchmark run (DigBench, high effort). Faster without `/fast`. | Questions its own assumptions: when it hits a perceived blocker, it looks for a workaround and gets to a working solution. |
+| Reported weaknesses | Stops on a perceived "hard blocker" and asks for more information. Some users report overengineering and loops at the highest effort settings, and slowness at very high effort. | Uses more tokens and needs more attempts to find issues across a project. |
+
+**Default choice: Sol 6.2** for well-scoped implementation, refactoring and test work, which is most tasks here. **Use Sol 6.1** for exploratory work where the hard part is getting past an assumption: undocumented formats (blackbox decoding, MSP), hardware, platform quirks, or a 6.2 run that stopped on a blocker. Because of 6.2's reported tendency to overengineer, the brief should restate KISS and the exact scope.
+
+The weaknesses and the 6.1 strength above come from user anecdotes, not controlled tests. The official claims are only positioning, cost and benchmark scores. Sources: [OpenAI announcement (forum)](https://community.openai.com/t/gpt-6-2-astra-and-sol-are-now-available/1417531), [6.1 vs 6.2 comparison thread](https://community.openai.com/t/comparing-6-1-and-6-2-on-assumptions-blockers-and-problem-solving/1419489).
+
+## Conventions
+
+- Code comments, logs and console messages are in **French**. Everything that appears on YouTube (titles, description texts, chapter names) is in **English**.
+- Tests generate their media with ffmpeg `lavfi` in `tmp_path` (see `tests/conftest.py`). The video has the same shape as the DVR output (720×576 MJPEG + ADPCM AVI), and the tracks are sine-wave MP3s.
+- Never commit `config.yaml`, `state.json`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, or any flight data (videos, `.bbl` logs).
+
+## Safety rules (from the owner)
+
+- Never erase the drone's flash or anything on an SD card without explicit approval, and only after a verified copy. `import --keep` erases nothing.
+- Never run a real upload (`run` without `--dry-run`) unless asked. When testing, pass `--state` pointing to a throwaway file to protect the real `state.json`.
+- Commit and push only with the owner's approval.
+- Betaflight Configurator must be closed, or the serial port is busy. During a flash erase the drone stops responding for 5–10 s, which is normal.

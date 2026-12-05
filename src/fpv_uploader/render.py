@@ -64,7 +64,12 @@ def build_command(
     command.extend([
         "-filter_complex", filters,
         "-map", "0:v:0", "-map", "[aout]",
+        # Le DVR perd environ 15 % des images (paquets AVI vides). La copie du flux
+        # conserve les horodatages fiables et la durée exacte. Garder la cadence
+        # d'origine, sans -r ni réencodage à cadence fixe.
         "-c:v", "copy", "-c:a", "aac", "-b:a", cfg.audio_bitrate,
+        # La source ne stocke aucun SAR. En copie de flux, seul le conteneur MOV
+        # porte le rapport 4:3 (SAR 16:15 et DAR 4:3 vérifiés en sortie).
         "-aspect", cfg.aspect, "-movflags", "+faststart",
         "-t", f"{duration:.6f}", "-f", "mov", str(output_part),
     ])

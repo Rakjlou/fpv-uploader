@@ -22,6 +22,8 @@ from .config import Config
 from .errors import FpvError
 
 
+# Le scope youtube est requis pour playlistItems.insert, hors du périmètre de youtube.upload.
+# Il couvre aussi videos.insert et playlists.list.
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 _REAUTHORIZE = "Autorisation YouTube expirée ou révoquée, réautorisation dans le navigateur…"
 _TRANSIENT_HTTP = (500, 502, 503, 504)
@@ -147,6 +149,8 @@ class YouTubeClient:
     ) -> str:
         body = {
             "snippet": {"title": title, "description": description, "categoryId": cfg.category_id},
+            # Depuis le 2026-11-02, YouTube respecte les statuts public et non répertorié
+            # pour les vidéos envoyées par un projet API non audité.
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": cfg.made_for_kids},
         }
         try:
