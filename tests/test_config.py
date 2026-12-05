@@ -23,7 +23,7 @@ def test_load_example(tmp_path: Path) -> None:
         SimpleNamespace(title="Premier", artist="Artiste A"),
         SimpleNamespace(title="Deuxième", artist="Artiste B"),
     ]
-    assert render_description(cfg, 25, tracks) == "Musique :\n- Premier — Artiste A\n- Deuxième — Artiste B\n"
+    assert render_description(cfg, 25, tracks) == "Music:\n- Premier — Artiste A\n- Deuxième — Artiste B\n"
 
 
 def test_missing_config(tmp_path: Path) -> None:

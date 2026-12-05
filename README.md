@@ -73,11 +73,11 @@ Un chemin relatif fourni à `--state` part du dossier courant.
 | `state_file` | `state.json` | Fichier d’état, remplaçable avec `--state`. |
 | `start_index` | `25` | Premier numéro si le fichier d’état est absent. |
 | `title_template` | `"Air75II - Flight #{n}"` | Gabarit du titre avec `{n}` pour le numéro de vol. |
-| `description_template` | `Musique :` suivi de `{tracklist}` à la ligne | Gabarit de la description avec `{tracklist}` et, si souhaité, `{n}` et `{chapters}`. |
+| `description_template` | `Music:` suivi de `{tracklist}` à la ligne | Gabarit de la description avec `{tracklist}` et, si souhaité, `{n}` et `{chapters}`. |
 | `tracklist_line` | `"- {title} — {artist}"` | Gabarit d’une ligne de la liste des morceaux. |
-| `chapters_heading` | `"Chapitres :"` | Titre placé avant les chapitres (vide pour aucun). |
+| `chapters_heading` | `"Chapters:"` | Titre placé avant les chapitres (vide pour aucun). |
 | `chapter_intro` | `"Intro"` | Chapitre de 0:00 quand le premier vol commence après 10 s. |
-| `chapter_template` | `"Vol {k}"` | Titre d’un chapitre de vol, `{k}` étant son numéro. |
+| `chapter_template` | `"Flight {k}"` | Titre d’un chapitre de vol, `{k}` étant son numéro. |
 | `audio_mode` | `random` | Sélection aléatoire (`random`) ou en boucle (`loop`). |
 | `crossfade_seconds` | `5` | Durée du fondu enchaîné en secondes. À `0`, les morceaux sont concaténés directement. |
 | `fade_out_seconds` | `3` | Durée du fondu de sortie en secondes, plafonnée à la moitié de la vidéo. |

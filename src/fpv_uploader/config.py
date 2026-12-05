@@ -25,11 +25,11 @@ class Config:
 
     start_index: int = 25
     title_template: str = "Air75II - Flight #{n}"
-    description_template: str = "Musique :\n{tracklist}\n"
+    description_template: str = "Music:\n{tracklist}\n"
     tracklist_line: str = "- {title} — {artist}"
-    chapters_heading: str = "Chapitres :"
+    chapters_heading: str = "Chapters:"
     chapter_intro: str = "Intro"
-    chapter_template: str = "Vol {k}"
+    chapter_template: str = "Flight {k}"
 
     audio_mode: str = "random"
     crossfade_seconds: float = 5

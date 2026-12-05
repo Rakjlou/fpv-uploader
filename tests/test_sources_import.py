@@ -57,9 +57,9 @@ def test_discover_rejects_inconsistent_flight_folder(tmp_path: Path, videos: int
 def test_description_places_chapters() -> None:
     cfg = Config()
     description = render_description(cfg, 25, [], "0:00 Intro\n0:12 Vol 1")
-    assert description.endswith("\n\nChapitres :\n0:00 Intro\n0:12 Vol 1\n")
+    assert description.endswith("\n\nChapters:\n0:00 Intro\n0:12 Vol 1\n")
     cfg.description_template = "{chapters}\n---\n{tracklist}"
-    assert render_description(cfg, 25, [], "0:00 Intro").startswith("Chapitres :\n0:00 Intro\n---")
+    assert render_description(cfg, 25, [], "0:00 Intro").startswith("Chapters:\n0:00 Intro\n---")
     assert render_description(cfg, 25, []) == "\n---\n"
 
 

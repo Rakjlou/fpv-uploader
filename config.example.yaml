@@ -9,12 +9,12 @@ state_file: state.json           # surchargé par --state
 start_index: 25                  # lu UNIQUEMENT si le fichier d'état n'existe pas
 title_template: "Air75II - Flight #{n}"
 description_template: |
-  Musique :
+  Music:
   {tracklist}
 tracklist_line: "- {title} — {artist}"
-chapters_heading: "Chapitres :"    # chapitres YouTube des dossiers de vol ({chapters} ou fin de description)
+chapters_heading: "Chapters:"      # chapitres YouTube des dossiers de vol ({chapters} ou fin de description)
 chapter_intro: Intro
-chapter_template: "Vol {k}"
+chapter_template: "Flight {k}"
 
 audio_mode: random               # random | loop
 crossfade_seconds: 5             # fondu enchaîné entre deux morceaux (0 = concat simple)

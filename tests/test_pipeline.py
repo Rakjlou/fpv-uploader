@@ -355,8 +355,8 @@ def test_flight_folders_are_processed_and_archived(
 
     assert prepared == ["vol_a/PICT1.AVI"]
     assert [stem for stem, _, _ in client.uploads] == ["vol_a_PICT1", "vol_b_PICT2"]
-    assert "Chapitres :\n0:00 Intro\n0:12 Vol 1\n0:30 Vol 2" in descriptions[0]
-    assert "Chapitres" not in descriptions[1]
+    assert "Chapters:\n0:00 Intro\n0:12 Vol 1\n0:30 Vol 2" in descriptions[0]
+    assert "Chapters" not in descriptions[1]
     state, _ = load_state(cfg.state_file, cfg.start_index)
     assert sorted(record.source for record in state.videos.values()) == ["vol_a/PICT1.AVI", "vol_b/PICT2.AVI"]
     assert (cfg.done_dir / "vol_a" / "btfl_001.bbl").is_file()
