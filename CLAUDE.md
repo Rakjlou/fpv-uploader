@@ -17,6 +17,7 @@ uv run fpv-uploader import --keep         # import a flight without erasing SD c
 uv run fpv-uploader tracks sync | auth | playlists
 uv run fpv-uploader tui                   # open the interactive menu
 uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
+uv run python scripts/tui_screenshots.py  # regenerate the README's TUI screenshots in docs/
 ```
 
 Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
@@ -27,7 +28,7 @@ The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.
 
 `cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
 
-`tui.py` is a terminal front-end that runs each CLI task as a child process.
+`tui.py` is a terminal front-end that runs each CLI task as a child process. **When a change affects what the TUI shows** (labels, menus, layout, status lines, the render output), run `scripts/tui_screenshots.py` and commit the updated `docs/tui-*.svg` with the change. Update `RENDER_OUTPUT` in the script if the render messages change.
 
 **`run` (`pipeline.py`)**:
 - `sources.discover` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`, never by file date).
