@@ -12,7 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 uv sync                                   # install deps (Python ≥ 3.12, uv-managed)
 uv run pytest -q                          # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
 uv run pytest tests/test_pipeline.py::test_name   # single test
-uv run fpv-uploader run --dry-run --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
+uv run fpv-uploader render --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
 uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
 uv run fpv-uploader tracks sync | auth | playlists
 uv run fpv-uploader tui                   # open the interactive menu
@@ -46,7 +46,7 @@ For each source, the pipeline does this:
 
 **State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically right after the upload, then again after the playlist insert. A rerun finishes a half-done item: it does only the playlist insert, or only the move.
 
-**Flight numbering is shared across computers.** Right before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from every title in the target playlist, from the local records, and from numbers assigned earlier in the run, plus 1. `start_index` is only the floor. Dry runs never call YouTube, so their numbers are provisional.
+**Flight numbering is shared across computers.** Right before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from every title in the target playlist, from the local records, and from numbers assigned earlier in the run, plus 1. `start_index` is only the floor. `render` (internally `pipeline.run(dry_run=True)`) never calls YouTube, so its numbers are provisional.
 
 **Two render paths in `render.py`**:
 - Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.
@@ -111,6 +111,6 @@ The weaknesses and the 6.1 strength above come from user anecdotes, not controll
 ## Safety rules (from the owner)
 
 - Never erase the drone's flash or anything on an SD card without explicit approval, and only after a verified copy. `import --keep` erases nothing.
-- Never run a real upload (`run` without `--dry-run`) unless asked. When testing, pass `--state` pointing to a throwaway file to protect the real `state.json`.
+- Never run a real upload (`run`) unless asked; use `render` to test. When testing, pass `--state` pointing to a throwaway file to protect the real `state.json`.
 - Commit and push only with the owner's approval.
 - Betaflight Configurator must be closed, or the serial port is busy. During a flash erase the drone stops responding for 5–10 s, which is normal.

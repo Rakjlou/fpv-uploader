@@ -234,7 +234,8 @@ def test_dry_run_renders_and_advances_index_and_cursor_only_in_memory(
     assert {path.name for path in cfg.videos_dir.iterdir()} == {"PICT2.AVI", "PICT3.avi", "PICT10.AVI"}
     assert {path.name for path in cfg.output_dir.iterdir()} == {"PICT2.mov", "PICT3.mov", "PICT10.mov"}
     assert messages[0] == "Warning: Skipped orphaned tracks.yaml entry: Absent.mp3"
-    assert sum("provisional" in message for message in messages) == 1
+    assert messages.count("Render only: flight numbers are provisional and use only local state and start_index.") == 1
+    assert messages[-1] == f"Rendered 3 video(s) to {cfg.output_dir}. Nothing was uploaded."
     for i, name in enumerate(("PICT2.AVI", "PICT3.avi", "PICT10.AVI")):
         assert f"[{i + 1}/3] {name} (0:40) → Air75II - Flight #{25 + i}" in messages
         tracklist = "\n".join(f"- {tracks[j % 3].title} — Test" for j in range(i, i + 4))

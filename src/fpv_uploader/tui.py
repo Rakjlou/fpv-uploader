@@ -25,13 +25,13 @@ from .errors import FpvError
 
 MENUS = {
     "import": ("Import", ("import-keep", "import-erase")),
-    "publish": ("Publish", ("dry-run", "unlisted", "public")),
+    "publish": ("Publish", ("render", "unlisted", "public")),
     "tools": ("Tools", ("sync", "auth", "playlists")),
 }
 TASKS = {
     "import-keep": ("Import, keep originals", ("import", "--keep")),
     "import-erase": ("Import and erase", ("import",)),
-    "dry-run": ("Test render (no upload)", ("run", "--dry-run")),
+    "render": ("Render only (no upload)", ("render",)),
     "unlisted": ("Publish unlisted", ("run", "--unlisted")),
     "public": ("Publish public", ("run",)),
     "sync": ("Sync tracks", ("tracks", "sync")),

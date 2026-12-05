@@ -31,9 +31,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Process FPV videos.")
-    run.add_argument("--dry-run", action="store_true")
     run.add_argument("--unlisted", action="store_true")
     run.add_argument("--state", type=Path, metavar="FILE")
+
+    render = commands.add_parser("render", help="Render the videos to the output folder without uploading.")
+    render.add_argument("--state", type=Path, metavar="FILE")
 
     tracks = commands.add_parser("tracks", help="Manage tracks.yaml.")
     track_commands = tracks.add_subparsers(dest="tracks_command", required=True)
@@ -47,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     tui = commands.add_parser("tui", help="Open the interactive menu.")
-    for command in (run, importer, sync, auth, playlists, tui):
+    for command in (run, render, importer, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -64,7 +66,10 @@ def main(argv: list[str] | None = None) -> int:
 
         cfg = load_config(args.config)
         if args.command == "run":
-            return pipeline.run(cfg, dry_run=args.dry_run, unlisted=args.unlisted, state_path=args.state,
+            return pipeline.run(cfg, dry_run=False, unlisted=args.unlisted, state_path=args.state,
+                                progress=progress)
+        if args.command == "render":
+            return pipeline.run(cfg, dry_run=True, unlisted=False, state_path=args.state,
                                 progress=progress)
         if args.command == "import":
             from .importer import run_import

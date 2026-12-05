@@ -27,7 +27,7 @@ def local_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_cli_args(tmp_path: Path) -> None:
-    action = "dry-run"
+    action = "render"
     config = tmp_path / "custom config.yaml"
     assert tui.cli_args(action, config) == [
         sys.executable, "-u", "-m", "fpv_uploader.cli", *tui.TASKS[action][1], "--config", str(config),
@@ -81,7 +81,7 @@ def test_import_erase_requires_confirmation(local_config: Path) -> None:
             assert commands == [["import", "--config", str(local_config)]]
             assert _text(app, "#import-done") == tui.IMPORT_DONE
             await pilot.click("#publish-now")
-            assert app.screen.focused.id == "dry-run"
+            assert app.screen.focused.id == "render"
             await pilot.click("#back")
             assert isinstance(app.screen, tui.HomeScreen)
 
@@ -93,7 +93,7 @@ def test_public_publish_requires_confirmation(local_config: Path) -> None:
         app, commands = _app(local_config)
         async with app.run_test() as pilot:
             await pilot.click("#publish")
-            assert app.screen.focused.id == "dry-run"
+            assert app.screen.focused.id == "render"
             await pilot.click("#public")
             assert _text(app, "#confirmation Static") == "Publish 1 video(s) publicly on YouTube?"
             assert app.screen.focused.id == "cancel"
@@ -122,7 +122,7 @@ def test_failed_task_logs_stdout_and_stderr(local_config: Path) -> None:
             await pilot.press("enter")
             await _wait_until(pilot, lambda: _text(app, "#task-status") == "Failed (exit code 7)")
             assert app.screen.query_one(Log).lines == ["Rendering — 10%", "Bad bytes: �", ""]
-            assert commands == [["run", "--dry-run", "--config", str(local_config)]]
+            assert commands == [["render", "--config", str(local_config)]]
             assert not app.screen.query_one("#back", Button).disabled
 
     asyncio.run(drive())

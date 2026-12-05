@@ -154,7 +154,7 @@ def run(
         factory = youtube.connect if client_factory is None else client_factory
         client = factory(cfg)
     else:
-        out("Dry-run flight numbers are provisional and use only local state and start_index.")
+        out("Render only: flight numbers are provisional and use only local state and start_index.")
 
     videos, notes = discover(cfg)
     for note in notes:
@@ -240,7 +240,7 @@ def run(
         _finish_video(item, cfg.done_dir, rendered)
 
     if dry_run:
-        out(f"Dry run: rendered {len(skipped)} video(s) to {cfg.output_dir}. Nothing was uploaded.")
+        out(f"Rendered {len(skipped)} video(s) to {cfg.output_dir}. Nothing was uploaded.")
         return 0
     out(f"{len(uploaded)} video(s) uploaded")
     for record in uploaded:

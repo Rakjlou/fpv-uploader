@@ -8,12 +8,13 @@ from fpv_uploader.config import Config
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
+    assert "{run,render,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
 
 
-def test_invalid_arguments_return_error_code(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["run", "--unknown"]) == 1
-    assert "--unknown" in capsys.readouterr().err
+@pytest.mark.parametrize("option", ["--unknown", "--dry-run"])
+def test_invalid_arguments_return_error_code(capsys: pytest.CaptureFixture[str], option: str) -> None:
+    assert main(["run", option]) == 1
+    assert f"unrecognized arguments: {option}" in capsys.readouterr().err
 
 
 def test_run_accepts_options_and_custom_config(
@@ -25,16 +26,34 @@ def test_run_accepts_options_and_custom_config(
     def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None, progress) -> int:
         assert callable(progress)
         assert cfg.state_file == tmp_path / "state.json"
-        assert dry_run and unlisted
+        assert dry_run is False
+        assert unlisted is True
         assert state_path == Path("other.json")
         return 0
 
     monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
 
-    assert main(["run", "--dry-run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
+    assert main(["run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
 
 
-def test_run_dry_run_validates_tracks(
+def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "custom.yaml"
+    path.write_text("{}", encoding="utf-8")
+
+    def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None, progress) -> int:
+        assert callable(progress)
+        assert cfg.state_file == tmp_path / "state.json"
+        assert dry_run is True
+        assert unlisted is False
+        assert state_path == Path("x.json")
+        return 0
+
+    monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
+
+    assert main(["render", "--state", "x.json", "--config", str(path)]) == 0
+
+
+def test_render_validates_tracks(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "config.yaml"
@@ -43,7 +62,7 @@ def test_run_dry_run_validates_tracks(
     (tmp_path / "tracks.yaml").write_text("tracks: []\n", encoding="utf-8")
     monkeypatch.setattr("fpv_uploader.pipeline.resolve_binaries", lambda cfg: (Path("ffmpeg"), Path("ffprobe")))
 
-    assert main(["run", "--dry-run", "--config", str(config)]) == 1
+    assert main(["render", "--config", str(config)]) == 1
     assert "No usable tracks" in capsys.readouterr().err
 
 
