@@ -52,6 +52,12 @@ async def _wait_until(pilot: Pilot[None], condition: Callable[[], bool]) -> None
             await pilot.pause()
 
 
+async def _click_when_ready(pilot: Pilot[None], app: tui.FpvUploaderApp, selector: str) -> None:
+    # Textual ignores button clicks during its 0.2 s "-active" press effect.
+    await _wait_until(pilot, lambda: not app.screen.query_one(selector, Button).has_class("-active"))
+    await pilot.click(selector)
+
+
 def _text(app: tui.FpvUploaderApp, selector: str) -> str:
     return app.screen.query_one(selector, Static).render().plain
 
@@ -69,7 +75,7 @@ def test_import_erase_requires_confirmation(local_config: Path) -> None:
             assert isinstance(app.screen, tui.MenuScreen)
             assert not commands
 
-            await pilot.click("#import-erase")
+            await _click_when_ready(pilot, app, "#import-erase")
             await pilot.click("#confirm")
             await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
             assert commands == [["import", "--config", str(local_config)]]
@@ -96,7 +102,7 @@ def test_public_publish_requires_confirmation(local_config: Path) -> None:
             assert isinstance(app.screen, tui.MenuScreen)
             assert not commands
 
-            await pilot.click("#public")
+            await _click_when_ready(pilot, app, "#public")
             await pilot.click("#confirm")
             await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
             assert commands == [["run", "--config", str(local_config)]]
