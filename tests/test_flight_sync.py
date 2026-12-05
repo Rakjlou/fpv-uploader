@@ -100,3 +100,14 @@ def test_throttle_lookup_matches_firmware_endpoints() -> None:
     assert ys[0] == 1000 and ys[-1] == 2000 and len(ys) == 12
     assert np.all(np.diff(ys) > 0)
     assert throttle_lookup({"thr_mid": "50"}) is None
+
+
+def test_window_check_drops_isolated_outlier() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    good = np.array([-0.018, -0.030, -0.008, -0.008, 0.0, -0.002, -0.004, 0.008, -0.012, -0.002, -0.010, 0.020])
+    bias, std, worst, outliers = _check_residuals(np.append(good, 0.152))
+    assert outliers == 1 and worst <= 0.030 and std < 0.020
+    # fenêtres dispersées : la vidéo ne correspond pas aux journaux
+    with pytest.raises(SyncError, match="concordent"):
+        _check_residuals(np.array([-0.3, -0.1, 0.0, 0.12, 0.25, -0.2, 0.3, 0.06]))

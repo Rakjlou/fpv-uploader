@@ -6,7 +6,7 @@ On cherche le modèle d'horloge  t_fc = (1 + derive) * t_video + decalage  qui m
 
 1. recherche globale, sans a priori, de tous les décalages possibles (corrélation de Pearson par FFT) ;
 2. affinage fin du décalage et de la dérive sur la corrélation exacte ;
-3. vérification par fenêtres glissantes de 10 s et ajustement linéaire, avec des contrôles de confiance.
+3. vérification par fenêtres glissantes de 10 s (les fenêtres isolées sont écartées), avec des contrôles de confiance.
 Tout échec lève une erreur : aucune vidéo n'est produite avec une synchronisation douteuse.
 """
 import subprocess
@@ -35,6 +35,7 @@ MIN_WINDOWS = 3
 MAX_RESIDUAL_STD = 0.020       # s
 MAX_RESIDUAL = 0.050           # s
 MAX_BIAS = 0.015               # s
+MIN_AGREEING = 0.8             # part minimale des fenêtres en accord avec la médiane (à MAX_RESIDUAL près)
 
 
 class SyncError(FpvError):
@@ -265,6 +266,24 @@ def _refine(logs: _Logs, t0, t1, ok, img, offset, drift, v_mid):
     return best, mid - drift * v_mid, drift
 
 
+def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
+    """Écarts des fenêtres au modèle : écarte les fenêtres isolées, puis vérifie les seuils sur les autres.
+
+    Renvoie (écart moyen, écart-type, écart max, nombre de fenêtres écartées)."""
+    agreeing = np.abs(residuals - np.median(residuals)) <= MAX_RESIDUAL
+    if agreeing.sum() < MIN_WINDOWS or agreeing.mean() < MIN_AGREEING:
+        raise SyncError(
+            f"Synchronisation incohérente : seules {int(agreeing.sum())} fenêtres de 10 s sur {len(residuals)} "
+            "concordent entre elles. La vidéo et les journaux ne semblent pas correspondre.")
+    kept = residuals[agreeing]
+    bias, std, worst = float(kept.mean()), float(kept.std()), float(np.abs(kept).max())
+    if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD or worst > MAX_RESIDUAL:
+        raise SyncError(
+            f"Synchronisation incohérente (écart moyen {bias * 1e3:+.0f} ms, écart-type {std * 1e3:.0f} ms, max "
+            f"{worst * 1e3:.0f} ms) : la vidéo et les journaux ne semblent pas correspondre.")
+    return bias, std, worst, int((~agreeing).sum())
+
+
 def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print) -> ClockModel:
     if not np.isfinite(flow[:, 2]).sum() > 100:
         raise SyncError("Pas assez d'images exploitables pour synchroniser la vidéo.")
@@ -315,13 +334,11 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
             f"Synchronisation non vérifiable : {len(points)} fenêtre(s) de 10 s exploitable(s) sur {MIN_WINDOWS} "
             "nécessaires. Le vol contient peut-être trop peu de mouvement.")
     p = np.array(points)
-    # écart de chaque fenêtre au modèle retenu (estimé sur toutes les images à la fois)
+    # écart de chaque fenêtre au modèle retenu (estimé sur toutes les images à la fois). Une fenêtre isolée peut
+    # accrocher un faux pic (peu de mouvement, bord de journal) : elle est écartée si la grande majorité concorde.
     residuals = p[:, 1] - (drift * p[:, 0] + offset)
-    bias, std, worst = float(residuals.mean()), float(residuals.std()), float(np.abs(residuals).max())
-    out(f"    vérification : {len(points)} fenêtres de 10 s, écart moyen {bias * 1e3:+.1f} ms, "
-        f"écart-type {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
-    if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD or worst > MAX_RESIDUAL:
-        raise SyncError(
-            f"Synchronisation incohérente (écart moyen {bias * 1e3:+.0f} ms, écart-type {std * 1e3:.0f} ms, max "
-            f"{worst * 1e3:.0f} ms) : la vidéo et les journaux ne semblent pas correspondre.")
+    bias, std, worst, outliers = _check_residuals(residuals)
+    out(f"    vérification : {len(points) - outliers} fenêtres de 10 s concordantes"
+        + (f" ({outliers} isolée(s) écartée(s))" if outliers else "")
+        + f", écart moyen {bias * 1e3:+.1f} ms, écart-type {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
     return ClockModel(drift=drift, offset=offset)
