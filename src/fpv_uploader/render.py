@@ -98,7 +98,10 @@ def build_overlay_command(
     command.extend([
         "-filter_complex", f"{video};{audio}",
         "-map", "[vout]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        # Encoding was the bottleneck on a real 30 s DVR flight clip on an Apple M4. veryfast was ~2.3x faster than fast
+        # (2.9x vs 1.3x realtime), with nearly identical SSIM (0.989 vs 0.991) and similar file size. YouTube re-encodes uploads anyway.
+        # libx264 keeps the command portable across platforms and the output deterministic on a given machine.
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", cfg.audio_bitrate, "-movflags", "+faststart",
         "-t", f"{duration:.6f}", "-f", "mov", str(output_part),
     ])
