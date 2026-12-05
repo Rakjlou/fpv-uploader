@@ -11,6 +11,7 @@ dependencies = [
     "pillow>=13.0.0",
     "pyserial>=3.5",
     "pyyaml>=6",
+    "textual>=8.2.8",
 ]
 
 [project.scripts]

@@ -15,6 +15,7 @@ uv run pytest tests/test_pipeline.py::test_name   # single test
 uv run fpv-uploader run --dry-run --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
 uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
 uv run fpv-uploader tracks sync | auth | playlists
+uv run fpv-uploader tui                   # open the interactive menu
 uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
 ```
 
@@ -25,6 +26,8 @@ The launchers at the root wrap `uv run fpv-uploader …`: `.cmd`/`.ps1` for Wind
 ## Architecture
 
 `cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
+
+`tui.py` is a terminal front-end that runs each CLI task as a child process.
 
 **`run` (`pipeline.py`)**:
 - `sources.discover` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`, never by file date).

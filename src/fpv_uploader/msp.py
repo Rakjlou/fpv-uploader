@@ -148,13 +148,18 @@ class Msp:
         raise MspError("The blackbox flash erase did not finish in time.")
 
 
+def stm32_ports() -> list[str]:
+    """Return device names for STM32 virtual COM ports."""
+    return [port.device for port in list_ports.comports() if (port.vid, port.pid) == STM32_VCP]
+
+
 def find_flight_controller(port: str | None = None) -> tuple[Msp, str]:
     """Open the first port that responds as a Betaflight flight controller. Return the client and controller identity."""
     if port:
         candidates = [port]
     else:
-        ports = list(list_ports.comports())
-        preferred = [p.device for p in ports if (p.vid, p.pid) == STM32_VCP]
+        preferred = stm32_ports()
+        ports = list_ports.comports()
         candidates = preferred + [p.device for p in ports if p.device not in preferred and p.vid is not None]
     for device in candidates:
         try:

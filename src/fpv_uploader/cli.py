@@ -1,3 +1,5 @@
+"""Parse command-line options and dispatch to the uploader's entry points."""
+
 import argparse
 import sys
 import traceback
@@ -44,7 +46,8 @@ def main(argv: list[str] | None = None) -> int:
 
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
-    for command in (run, importer, sync, auth, playlists):
+    tui = commands.add_parser("tui", help="Open the interactive menu.")
+    for command in (run, importer, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -53,6 +56,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if exc.code == 0 else 1
 
     try:
+        if args.command == "tui":
+            from .tui import FpvUploaderApp
+
+            FpvUploaderApp(args.config).run()
+            return 0
+
         cfg = load_config(args.config)
         if args.command == "run":
             return pipeline.run(cfg, dry_run=args.dry_run, unlisted=args.unlisted, state_path=args.state,

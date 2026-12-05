@@ -50,6 +50,11 @@ Each new video goes at the top of the configured playlist, "Tiny Whoop Sessions"
 
 ## Usage
 
+**Interactive menu.** Double-click `fpv-uploader.command` on macOS or `fpv-uploader.cmd` on
+Windows, run `.\fpv-uploader.ps1` from PowerShell, or run `uv run fpv-uploader tui` from a
+terminal to import flights, publish videos, and access tools. macOS Terminal.app renders the
+menu with 256 colors, and it looks better in iTerm2 or Ghostty.
+
 Put source videos in `videos/` and tracks from the YouTube Audio Library in `tracks/`.
 To publish videos, set `playlist_id` and set up YouTube access.
 
@@ -65,7 +70,7 @@ It imports the flight, tells you when you can unplug the drone,
 and waits for you to press Enter before editing and uploading. Options such as `--unlisted` apply to the upload.
 If the import fails, nothing is uploaded.
 
-The macOS launchers keep the Terminal window open until you press Enter, whether the command succeeds or fails.
+The macOS import and upload launchers keep the Terminal window open until you press Enter, whether the command succeeds or fails.
 
 | Command | What it does |
 | --- | --- |

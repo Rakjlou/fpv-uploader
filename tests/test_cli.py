@@ -8,7 +8,7 @@ from fpv_uploader.config import Config
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,tracks,import,auth,playlists}" in capsys.readouterr().out
+    assert "{run,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
 
 
 def test_invalid_arguments_return_error_code(capsys: pytest.CaptureFixture[str]) -> None:
