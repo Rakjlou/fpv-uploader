@@ -1,13 +1,13 @@
-"""Synchronisation automatique vidéo / blackbox.
+"""Automatically synchronize video with blackbox logs.
 
-Le mouvement de l'image (flux optique entre images successives) est comparé au gyroscope du drone :
-lacet <-> translation horizontale, tangage <-> translation verticale, roulis <-> rotation de l'image.
-On cherche le modèle d'horloge  t_fc = (1 + derive) * t_video + decalage  qui maximise la corrélation.
+Compare image motion (optical flow between consecutive frames) with readings from the drone's gyroscope.
+Yaw corresponds to horizontal translation, pitch to vertical translation, and roll to image rotation.
+Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correlation.
 
-1. recherche globale, sans a priori, de tous les décalages possibles (corrélation de Pearson par FFT) ;
-2. affinage fin du décalage et de la dérive sur la corrélation exacte ;
-3. vérification par fenêtres glissantes de 10 s (les fenêtres isolées sont écartées), avec des contrôles de confiance.
-Tout échec lève une erreur : aucune vidéo n'est produite avec une synchronisation douteuse.
+1. Search all possible offsets globally with no initial guess, using FFT-based Pearson correlation.
+2. Refine the offset and drift using the exact correlation.
+3. Verify with sliding 10-second windows, rejecting outliers and checking confidence.
+If any step fails, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
 from collections.abc import Callable
@@ -22,24 +22,24 @@ from .flightdata import Flight
 from .media import run_ffprobe
 
 FLOW_W, FLOW_H = 360, 288
-MAX_PAIR_GAP = 0.12            # s : au-delà, deux images ne sont pas consécutives
-BIN = 0.02                     # s : pas de la recherche globale
-DRIFTS = np.arange(-0.005, 0.00501, 0.0005)  # dérives testées (s/s) : ±5 ms/s
-MIN_OVERLAP_S = 20.0           # recouvrement minimal vidéo / journaux pour une corrélation
-MIN_PEAK_RATIO = 1.3           # meilleur pic / meilleur pic concurrent (> 1 s)
+MAX_PAIR_GAP = 0.12            # maximum gap between consecutive frames (s)
+BIN = 0.02                     # global search step (s)
+DRIFTS = np.arange(-0.005, 0.00501, 0.0005)  # tested drift rates (s/s), spanning ±5 ms/s
+MIN_OVERLAP_S = 20.0           # minimum overlap between video and logs for correlation (s)
+MIN_PEAK_RATIO = 1.3           # best peak divided by the best competing peak more than 1 s away
 WINDOW = 10.0
 WINDOW_STEP = 5.0
-MIN_WINDOW_SCORE = 1.5         # somme des |r| sur les 3 axes dans une fenêtre
-MIN_WINDOW_SHARPNESS = 1.8     # score du pic / score médian autour
+MIN_WINDOW_SCORE = 1.5         # sum of |r| across the three axes within a window
+MIN_WINDOW_SHARPNESS = 1.8     # peak score divided by the surrounding median score
 MIN_WINDOWS = 3
 MAX_RESIDUAL_STD = 0.020       # s
 MAX_RESIDUAL = 0.050           # s
 MAX_BIAS = 0.015               # s
-MIN_AGREEING = 0.8             # part minimale des fenêtres en accord avec la médiane (à MAX_RESIDUAL près)
+MIN_AGREEING = 0.8             # minimum fraction of windows within MAX_RESIDUAL of the median
 
 
 class SyncError(FpvError):
-    """Synchronisation vidéo / blackbox impossible ou douteuse."""
+    """Synchronization between video and blackbox logs failed or is unreliable."""
 
 
 @dataclass
@@ -51,12 +51,12 @@ class ClockModel:
         return v * (1 + self.drift) + self.offset
 
 
-# ---------------------------------------------------------------------------------------------- flux optique
+# ---------------------------------------------------------------------------------------------- optical flow
 def video_frame_times(ffprobe: Path, video: Path) -> np.ndarray:
-    """PTS (s) des images réellement présentes.
+    """Presentation timestamps (s) for frames actually present.
 
-    Les paquets vides des AVI représentent environ 15 % d'images manquantes.
-    Les PTS des images présentes sont fiables et servent directement à la synchronisation.
+    Empty AVI packets account for about 15% missing frames.
+    The timestamps of frames that are present are reliable and can be used directly for synchronization.
     """
     stdout = run_ffprobe(ffprobe, video, ["-select_streams", "v:0", "-show_entries", "packet=pts_time,size"], "csv=p=0")
     times = []
@@ -68,19 +68,19 @@ def video_frame_times(ffprobe: Path, video: Path) -> np.ndarray:
             times.append(float(parts[0]))
     pts = np.array(times)
     if len(pts) < 2 or np.any(np.diff(pts) <= 0):
-        raise SyncError(f"Horodatage des images illisible pour {video}.")
+        raise SyncError(f"Cannot read frame timestamps for {video}.")
     return pts
 
 
 def compute_flow(
     ffmpeg: Path, video: Path, pts: np.ndarray, progress: Callable[[int, int], None] | None = None
 ) -> np.ndarray:
-    """Mouvement entre images successives : colonnes t0, t1, dx (px), dy (px), angle (°)."""
+    """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°)."""
     command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0", "-fps_mode", "passthrough",
                "-vf", f"scale={FLOW_W}:{FLOW_H},format=gray", "-f", "rawvideo", "-"]
     mask = np.full((FLOW_H, FLOW_W), 255, np.uint8)
-    mask[int(FLOW_H * 0.72):, :] = 0   # bloc OSD du bas
-    mask[:int(FLOW_H * 0.08), :] = 0   # bande du haut
+    mask[int(FLOW_H * 0.72):, :] = 0   # bottom OSD block
+    mask[:int(FLOW_H * 0.08), :] = 0   # top strip
     centre = np.array([FLOW_W / 2, FLOW_H / 2])
     size = FLOW_W * FLOW_H
     rows = []
@@ -100,7 +100,7 @@ def compute_flow(
                     p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, img, p0, None, winSize=(21, 21), maxLevel=3)
                     good = st.ravel() == 1
                     if good.sum() >= 12:
-                        cv2.setRNGSeed(0x5EED)  # RANSAC reproductible
+                        cv2.setRNGSeed(0x5EED)  # reproducible RANSAC
                         m, inliers = cv2.estimateAffinePartial2D(
                             p0[good], p1[good], method=cv2.RANSAC, ransacReprojThreshold=2.0)
                         if m is not None and inliers.sum() >= 10:
@@ -117,20 +117,20 @@ def compute_flow(
         proc.stderr.close()
         code = proc.wait()
     if code != 0:
-        raise SyncError(f"ffmpeg a échoué en lisant {video} : {stderr.strip()[-500:]}")
+        raise SyncError(f"ffmpeg failed while reading {video}: {stderr.strip()[-500:]}")
     if index != len(pts):
-        raise SyncError(f"{index} images décodées pour {len(pts)} horodatages : vidéo inexploitable.")
+        raise SyncError(f"Decoded {index} frame(s) for {len(pts)} timestamp(s). The video cannot be used.")
     if progress is not None:
         progress(index, len(pts))
     return np.array(rows, dtype=float).reshape(-1, 5)
 
 
-# ---------------------------------------------------------------------------------------------- corrélations
+# ---------------------------------------------------------------------------------------------- correlations
 def _image_rates(flow: np.ndarray):
     t0, t1, dx, dy, ang = flow.T
     dt = t1 - t0
     ok = np.isfinite(dx) & (dt < MAX_PAIR_GAP)
-    # axe gyro k (0 roulis, 1 tangage, 2 lacet) <-> mouvement d'image
+    # Gyro axis k (0 roll, 1 pitch, 2 yaw) and its corresponding image motion
     img = [np.where(ok, ang, 0) / dt, np.where(ok, dy, 0) / dt, np.where(ok, dx, 0) / dt]
     return t0, t1, ok, img
 
@@ -145,7 +145,7 @@ class _Logs:
         self.end = max(f.end for f in flights)
 
     def scores(self, t0, t1, ok, img, offset, drift):
-        """Somme sur les 3 axes de |r| entre gyro moyenné sur chaque intervalle d'images et mouvement d'image."""
+        """Sum |r| across the three axes for image motion and gyro readings averaged over each frame interval."""
         a = t0 * (1 + drift) + offset
         b = t1 * (1 + drift) + offset
         g = [[], [], []]
@@ -170,7 +170,7 @@ class _Logs:
 
 
 class _Spectra:
-    """Transformées de Fourier des séries gyro (fixes), mises en cache par taille de transformée."""
+    """Cache Fourier transforms of the fixed gyro series by transform size."""
 
     def __init__(self, gyro: list[np.ndarray], mask: np.ndarray):
         self.gyro, self.mask = gyro, mask
@@ -184,9 +184,9 @@ class _Spectra:
 
 
 def _pearson_all_lags(xs: list[np.ndarray], mx: np.ndarray, spectra: _Spectra, n_min: float):
-    """Somme sur les axes de |r| de Pearson entre xs[k] (vidéo) et le gyro décalé de chaque lag, via FFT.
+    """Use FFT to sum the absolute Pearson correlations across axes for xs[k] (video) and the gyro at each lag.
 
-    c[L] = sum_i u[i] * v[i + L] pour L de -(nx - 1) à ny - 1. Renvoie (score[lag], lags)."""
+    The correlation is c[L] = sum_i u[i] * v[i + L] for L from -(nx - 1) to ny - 1. Return (score[lag], lags)."""
     nx, ny = len(mx), len(spectra.mask)
     size = 1 << int(np.ceil(np.log2(nx + ny)))
     f_my, f_gyro = spectra.get(size)
@@ -228,7 +228,7 @@ def _global_search(t0, t1, ok, img, flights: list[Flight], fc_start: float, fc_e
         gyro.append(mean * mask)
     spectra = _Spectra(gyro, mask)
     n_min = MIN_OVERLAP_S / BIN * 0.5
-    results = []  # (score[lag], décalages, dérive)
+    results = []  # (score[lag], offsets, drift)
     for drift in DRIFTS:
         centre = (t0[ok] + t1[ok]) / 2 * (1 + drift)
         c0 = centre.min()
@@ -238,7 +238,7 @@ def _global_search(t0, t1, ok, img, flights: list[Flight], fc_start: float, fc_e
         score, lags = _pearson_all_lags([mean * mx for mean, _ in binned], mx, spectra, n_min)
         results.append((score, fc_start + lags * BIN - c0, drift))
     best = max(((float(s.max()), float(o[int(np.argmax(s))]), d) for s, o, d in results))
-    # meilleur concurrent : le meilleur score à plus de 1 s du pic retenu, toutes dérives confondues
+    # The runner-up is the highest score more than 1 s from the selected peak across all drift rates
     rival = 0.0
     for s, o, _ in results:
         far = np.abs(o - best[1]) > 1.0
@@ -248,8 +248,8 @@ def _global_search(t0, t1, ok, img, flights: list[Flight], fc_start: float, fc_e
 
 
 def _refine(logs: _Logs, t0, t1, ok, img, offset, drift, v_mid):
-    """Descente par coordonnées sur (décalage au milieu de la vidéo, dérive) : deux paramètres peu corrélés."""
-    mid = offset + drift * v_mid  # décalage local au milieu du recouvrement
+    """Use coordinate descent on offset at the video midpoint and drift, two weakly correlated parameters."""
+    mid = offset + drift * v_mid  # local offset at the midpoint of the overlap
 
     def score(m, d):
         s, _ = logs.scores(t0, t1, ok, img, m - d * v_mid, d)
@@ -271,44 +271,44 @@ def _refine(logs: _Logs, t0, t1, ok, img, offset, drift, v_mid):
 
 
 def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
-    """Écarts des fenêtres au modèle : écarte les fenêtres isolées, puis vérifie les seuils sur les autres.
+    """Compare windows to the model. Drop outliers, then check thresholds on the remaining windows.
 
-    Renvoie (écart moyen, écart-type, écart max, nombre de fenêtres écartées)."""
+    Return the mean residual, standard deviation, maximum residual, and number of windows dropped."""
     agreeing = np.abs(residuals - np.median(residuals)) <= MAX_RESIDUAL
     if agreeing.sum() < MIN_WINDOWS or agreeing.mean() < MIN_AGREEING:
         raise SyncError(
-            f"Synchronisation incohérente : seules {int(agreeing.sum())} fenêtres de 10 s sur {len(residuals)} "
-            "concordent entre elles. La vidéo et les journaux ne semblent pas correspondre.")
+            f"Inconsistent synchronization. Only {int(agreeing.sum())} of {len(residuals)} 10-second window(s) "
+            "agree. The video and blackbox logs do not appear to match.")
     kept = residuals[agreeing]
     bias, std, worst = float(kept.mean()), float(kept.std()), float(np.abs(kept).max())
     if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD or worst > MAX_RESIDUAL:
         raise SyncError(
-            f"Synchronisation incohérente (écart moyen {bias * 1e3:+.0f} ms, écart-type {std * 1e3:.0f} ms, max "
-            f"{worst * 1e3:.0f} ms) : la vidéo et les journaux ne semblent pas correspondre.")
+            f"Inconsistent synchronization (mean residual {bias * 1e3:+.0f} ms, standard deviation {std * 1e3:.0f} ms, max "
+            f"{worst * 1e3:.0f} ms). The video and blackbox logs do not appear to match.")
     return bias, std, worst, int((~agreeing).sum())
 
 
 def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print) -> ClockModel:
     if not np.isfinite(flow[:, 2]).sum() > 100:
-        raise SyncError("Pas assez d'images exploitables pour synchroniser la vidéo.")
+        raise SyncError("Too few usable frames to synchronize the video.")
     t0, t1, ok, img = _image_rates(flow)
     logs = _Logs(flights)
 
     (score, offset, drift), rival = _global_search(t0, t1, ok, img, flights, logs.start, logs.end)
     ratio = score / rival if rival > 0 else float("inf")
-    out(f"    recherche globale : décalage {offset:+.2f} s, dérive {drift * 1e3:+.1f} ms/s, "
-        f"pic {ratio:.2f}x plus net que le suivant")
+    out(f"    Global search: offset {offset:+.2f} s, drift {drift * 1e3:+.1f} ms/s, "
+        f"peak score {ratio:.2f}x the runner-up")
     if score <= 0 or ratio < MIN_PEAK_RATIO:
         raise SyncError(
-            f"Synchronisation ambiguë : le meilleur alignement n'est que {ratio:.2f} fois meilleur que le suivant "
-            f"(minimum {MIN_PEAK_RATIO}). Le vol contient peut-être trop peu de mouvement.")
+            f"Ambiguous synchronization. The best alignment scored only {ratio:.2f} times as high as the runner-up "
+            f"(minimum {MIN_PEAK_RATIO}). There may be too little movement in the flight.")
 
     covered = ok & (t0 * (1 + drift) + offset > logs.start) & (t1 * (1 + drift) + offset < logs.end)
     v_mid = float(np.median(t0[covered])) if covered.any() else float(np.median(t0))
     _, offset, drift = _refine(logs, t0, t1, ok, img, offset, drift, v_mid)
-    out(f"    affinage : décalage {offset:+.3f} s, dérive {drift * 1e3:+.2f} ms/s")
+    out(f"    Refined offset: {offset:+.3f} s, drift: {drift * 1e3:+.2f} ms/s")
 
-    # vérification par fenêtres glissantes
+    # Verify with sliding windows
     points = []
     for f in flights:
         v_start = (f.start - offset) / (1 + drift)
@@ -323,7 +323,7 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
             w_t0, w_t1, w_ok, w_img = t0[win], t1[win], ok[win], [x[win] for x in img]
             scores = []
             for o in grid:
-                # décalage local constant sur la fenêtre : t_fc = t + o
+                # Use a constant local offset within the window, t_fc = t + o
                 s, _ = logs.scores(w_t0, w_t1, w_ok, w_img, o, 0.0)
                 scores.append(np.nan if s is None else s)
             scores = np.array(scores)
@@ -335,14 +335,14 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
             ws += WINDOW_STEP
     if len(points) < MIN_WINDOWS:
         raise SyncError(
-            f"Synchronisation non vérifiable : {len(points)} fenêtre(s) de 10 s exploitable(s) sur {MIN_WINDOWS} "
-            "nécessaires. Le vol contient peut-être trop peu de mouvement.")
+            f"Could not verify synchronization. Found {len(points)} usable 10-second window(s), with {MIN_WINDOWS} "
+            "required. There may be too little movement in the flight.")
     p = np.array(points)
-    # écart de chaque fenêtre au modèle retenu (estimé sur toutes les images à la fois). Une fenêtre isolée peut
-    # accrocher un faux pic (peu de mouvement, bord de journal) : elle est écartée si la grande majorité concorde.
+    # Check each window against the model fitted to all frames. An isolated window may pick up a spurious
+    # peak (little movement or the edge of a log), so drop it if the vast majority agree.
     residuals = p[:, 1] - (drift * p[:, 0] + offset)
     bias, std, worst, outliers = _check_residuals(residuals)
-    out(f"    vérification : {len(points) - outliers} fenêtres de 10 s concordantes"
-        + (f" ({outliers} isolée(s) écartée(s))" if outliers else "")
-        + f", écart moyen {bias * 1e3:+.1f} ms, écart-type {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
+    out(f"    {len(points) - outliers} matching 10-second window(s)"
+        + (f" ({outliers} outlier(s) dropped)" if outliers else "")
+        + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
     return ClockModel(drift=drift, offset=offset)

@@ -19,7 +19,7 @@ def _resolve_binary(name: str, configured_path: Path | None) -> Path:
         return Path(found)
     if configured_path is not None and configured_path.is_file():
         return configured_path
-    raise FpvError(f"{name} introuvable. Installez FFmpeg : winget install --id Gyan.FFmpeg -e")
+    raise FpvError(f"{name} not found. To install FFmpeg, run winget install --id Gyan.FFmpeg -e")
 
 
 def resolve_binaries(cfg: Config) -> tuple[Path, Path]:
@@ -42,7 +42,7 @@ def count_video_packets(ffprobe: Path, path: Path) -> int:
     try:
         return int(info["streams"][0]["nb_read_packets"])
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise FpvError(f"Nombre de paquets vidéo ffprobe indisponible pour {path}.") from exc
+        raise FpvError(f"ffprobe did not report a video packet count for {path}.") from exc
 
 
 def run_ffprobe(ffprobe: Path, path: Path, options: list[str], output_format: str) -> str:
@@ -50,9 +50,9 @@ def run_ffprobe(ffprobe: Path, path: Path, options: list[str], output_format: st
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
     except subprocess.CalledProcessError as exc:
-        raise FpvError(f"ffprobe a échoué pour {path} (code {exc.returncode}) : {exc.stderr.strip()}") from exc
+        raise FpvError(f"ffprobe failed for {path} (exit code {exc.returncode}): {exc.stderr.strip()}") from exc
     except OSError as exc:
-        raise FpvError(f"Impossible de lancer ffprobe ({ffprobe}) : {exc}") from exc
+        raise FpvError(f"Cannot run ffprobe ({ffprobe}): {exc}") from exc
     return result.stdout
 
 
@@ -61,9 +61,9 @@ def _probe_json(ffprobe: Path, path: Path, options: list[str]) -> dict[str, Any]
     try:
         info = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise FpvError(f"Réponse JSON de ffprobe invalide pour {path} : {exc}") from exc
+        raise FpvError(f"Invalid ffprobe JSON response for {path}: {exc}") from exc
     if not isinstance(info, dict):
-        raise FpvError(f"Réponse JSON de ffprobe invalide pour {path} : objet attendu.")
+        raise FpvError(f"Expected a JSON object in the ffprobe response for {path}.")
     return info
 
 

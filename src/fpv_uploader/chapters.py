@@ -1,7 +1,7 @@
-"""Chapitres YouTube tirés des vols (un journal blackbox = un armement).
+"""YouTube chapters from flights, where each blackbox log covers one arming.
 
-Règles YouTube : premier chapitre à 0:00, au moins 3 chapitres, chacun d'au moins 10 s.
-Les armements de moins de 10 s (armement au sol, crash flip) ne donnent pas de chapitre.
+YouTube requires at least three chapters of at least 10 s each, starting at 0:00.
+Arming periods under 10 s (arming on the ground, crash flips) do not get a chapter.
 """
 import math
 from collections.abc import Callable
@@ -16,7 +16,7 @@ MIN_CHAPTER = 10.0
 def build_chapters(
     flights: list[Flight], clock: ClockModel, duration: float, intro: str, title_for: Callable[[int], str]
 ) -> list[tuple[int, str]]:
-    """Liste (seconde de début, titre), ou liste vide si les règles de YouTube ne peuvent pas être respectées."""
+    """Return (start second, title) pairs, or an empty list if YouTube's requirements cannot be met."""
     starts = []
     for flight in flights:
         v0 = max(0.0, (flight.start - clock.offset) / (1 + clock.drift))

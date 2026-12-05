@@ -1,11 +1,11 @@
-# Secrets / état local
+# Secrets and local state
 client_secret*.json
 token.json
 state.json
 *_state.json
 config.yaml
 
-# Médias et sorties
+# Media and output
 videos/
 tracks/
 output/

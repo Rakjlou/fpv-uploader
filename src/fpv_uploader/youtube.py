@@ -22,10 +22,11 @@ from .config import Config
 from .errors import FpvError
 
 
-# Le scope youtube est requis pour playlistItems.insert, hors du périmètre de youtube.upload.
-# Il couvre aussi videos.insert et playlists.list.
+# playlistItems.insert requires the youtube scope because youtube.upload does not cover it.
+# The youtube scope also covers videos.insert and playlists.list.
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
-_REAUTHORIZE = "Autorisation YouTube expirée ou révoquée, réautorisation dans le navigateur…"
+_REAUTHORIZE = "YouTube authorization expired or was revoked. Run the command again to reauthorize in the browser."
+_REOPEN_BROWSER = "YouTube authorization expired or was revoked. Reopening the browser to reauthorize."
 _TRANSIENT_HTTP = (500, 502, 503, 504)
 _NETWORK_ERRORS = (httplib2.HttpLib2Error, OSError, HTTPException)
 _UPLOAD_ATTEMPTS = 10
@@ -33,7 +34,7 @@ _PLAYLIST_ATTEMPTS = 3
 
 
 class UploadError(FpvError):
-    """Échec de l'envoi d'une vidéo à YouTube."""
+    """Uploading a video to YouTube failed."""
 
 
 def _load_credentials(path: Path) -> Credentials | None:
@@ -42,7 +43,7 @@ def _load_credentials(path: Path) -> Credentials | None:
         scopes = token.get("scopes") if isinstance(token, dict) else None
         if isinstance(scopes, str):
             scopes = scopes.split()
-        # Le chargeur Google remplace les scopes stockés par ceux qu'on lui passe.
+        # Google's loader replaces the stored scopes with the scopes passed to it.
         if isinstance(scopes, list) and all(scope in scopes for scope in SCOPES):
             return Credentials.from_authorized_user_file(str(path), SCOPES)
     except FileNotFoundError:
@@ -50,7 +51,7 @@ def _load_credentials(path: Path) -> Credentials | None:
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         pass
 
-    print(_REAUTHORIZE)
+    print(_REOPEN_BROWSER)
     return None
 
 
@@ -68,7 +69,7 @@ def _save_credentials(path: Path, creds: Credentials) -> None:
         os.replace(temp_path, path)
         temp_path = None
     except OSError as exc:
-        raise FpvError(f"Impossible d'enregistrer l'autorisation YouTube dans {path} ({exc}).") from exc
+        raise FpvError(f"Cannot save YouTube authorization to {path} ({exc}).") from exc
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -83,27 +84,27 @@ def get_credentials(cfg: Config) -> Credentials:
             try:
                 creds.refresh(Request())
             except RefreshError:
-                print(_REAUTHORIZE)
+                print(_REOPEN_BROWSER)
             except TransportError as exc:
-                raise FpvError(f"Impossible de joindre le service d'autorisation YouTube ({exc}).") from exc
+                raise FpvError(f"Cannot reach the YouTube authorization service ({exc}).") from exc
             else:
                 _save_credentials(cfg.token_file, creds)
                 return creds
 
     secret = cfg.client_secret_file
-    readme = "Consultez la section « Configuration de l'API YouTube » du README."
+    readme = 'See "YouTube API setup" in the README.'
     try:
         if not secret.is_file():
             raise FileNotFoundError(secret)
         flow = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES)
     except FileNotFoundError as exc:
-        raise FpvError(f"Fichier de configuration OAuth absent ({secret}). {readme}") from exc
+        raise FpvError(f"OAuth client configuration file missing ({secret}). {readme}") from exc
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise FpvError(f"Fichier de configuration OAuth illisible ou invalide ({secret}). {readme}") from exc
+        raise FpvError(f"OAuth client configuration file unreadable or invalid ({secret}). {readme}") from exc
     try:
         creds = flow.run_local_server(port=0, access_type="offline", prompt="consent")
     except (OAuth2Error, OSError, ValueError, Warning) as exc:
-        raise FpvError(f"Échec de l'autorisation YouTube ({exc}).") from exc
+        raise FpvError(f"YouTube authorization failed ({exc}).") from exc
     _save_credentials(cfg.token_file, creds)
     return creds
 
@@ -115,7 +116,7 @@ def _http_reason(error: HttpError) -> str:
             return reason
     except (ValueError, KeyError, IndexError, TypeError):
         pass
-    return error.reason or "raison inconnue"
+    return error.reason or "unknown reason"
 
 
 def _http_message(error: HttpError) -> str:
@@ -126,11 +127,11 @@ def _execute_read(request: HttpRequest, action: str) -> dict[str, Any]:
     try:
         return request.execute()
     except HttpError as exc:
-        raise FpvError(f"{action} a échoué sur YouTube ({_http_message(exc)}).") from exc
+        raise FpvError(f"{action} failed on YouTube ({_http_message(exc)}).") from exc
     except RefreshError as exc:
-        raise FpvError(f"{_REAUTHORIZE} Relancez la commande.") from exc
+        raise FpvError(_REAUTHORIZE) from exc
     except (*_NETWORK_ERRORS, TransportError) as exc:
-        raise FpvError(f"{action} a échoué sur YouTube ({exc}).") from exc
+        raise FpvError(f"{action} failed on YouTube ({exc}).") from exc
 
 
 class YouTubeClient:
@@ -149,8 +150,8 @@ class YouTubeClient:
     ) -> str:
         body = {
             "snippet": {"title": title, "description": description, "categoryId": cfg.category_id},
-            # Depuis le 2026-11-02, YouTube respecte les statuts public et non répertorié
-            # pour les vidéos envoyées par un projet API non audité.
+            # Since 2026-11-02, YouTube honors public and unlisted visibility
+            # for videos uploaded by an unaudited API project.
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": cfg.made_for_kids},
         }
         try:
@@ -158,7 +159,7 @@ class YouTubeClient:
                 str(path), mimetype="video/quicktime", chunksize=8 * 1024 * 1024, resumable=True
             )
         except OSError as exc:
-            raise UploadError(f"Impossible de lire la vidéo {path} ({exc}).") from exc
+            raise UploadError(f"Cannot read video {path} ({exc}).") from exc
 
         with media.stream():
             request = self._service.videos().insert(
@@ -170,24 +171,24 @@ class YouTubeClient:
                 try:
                     status, response = request.next_chunk()
                 except RefreshError as exc:
-                    raise FpvError(f"{_REAUTHORIZE} Relancez la commande.") from exc
+                    raise FpvError(_REAUTHORIZE) from exc
                 except (HttpError, *_NETWORK_ERRORS) as exc:
                     failures += 1
                     if isinstance(exc, HttpError) and exc.status_code not in _TRANSIENT_HTTP:
-                        raise UploadError(f"Échec de l'upload YouTube ({_http_message(exc)}).") from exc
+                        raise UploadError(f"YouTube upload failed ({_http_message(exc)}).") from exc
                     if failures == _UPLOAD_ATTEMPTS:
                         reason = _http_message(exc) if isinstance(exc, HttpError) else str(exc)
                         raise UploadError(
-                            f"Échec de l'upload YouTube après {failures} tentatives ({reason})."
+                            f"YouTube upload failed after {failures} attempt(s) ({reason})."
                         ) from exc
                     self._sleep(random.random() * 2**failures)
                     continue
                 if status is not None and response is None:
-                    progress(f"Upload YouTube : {int(status.progress() * 100)} %")
+                    progress(f"YouTube upload: {int(status.progress() * 100)}%")
 
         if "id" not in response:
-            raise UploadError("YouTube n'a renvoyé aucun identifiant de vidéo après l'upload.")
-        progress("Upload YouTube : 100 %")
+            raise UploadError("YouTube returned no video ID after the upload.")
+        progress("YouTube upload: 100%")
         return response["id"]
 
     def add_to_playlist_top(self, playlist_id: str, video_id: str) -> str:
@@ -205,20 +206,20 @@ class YouTubeClient:
                 response = request.execute()
             except HttpError as exc:
                 if _http_reason(exc) == "manualSortRequired":
-                    raise FpvError("Pour ajouter la vidéo en tête, passez la playlist en tri Manuel.") from exc
+                    raise FpvError("Set the playlist sort order to Manual to add the video at the top.") from exc
                 if exc.status_code not in _TRANSIENT_HTTP or attempt == _PLAYLIST_ATTEMPTS:
-                    raise FpvError(f"Échec de l'ajout à la playlist ({_http_message(exc)}).") from exc
+                    raise FpvError(f"Could not add the video to the playlist ({_http_message(exc)}).") from exc
                 self._sleep(random.random() * 2**attempt)
                 attempt += 1
             except RefreshError as exc:
-                raise FpvError(f"{_REAUTHORIZE} Relancez la commande.") from exc
+                raise FpvError(_REAUTHORIZE) from exc
             except (*_NETWORK_ERRORS, TransportError) as exc:
-                raise FpvError(f"Échec de l'ajout à la playlist ({exc}).") from exc
+                raise FpvError(f"Could not add the video to the playlist ({exc}).") from exc
             else:
                 break
 
         if "id" not in response:
-            raise FpvError("YouTube n'a renvoyé aucun identifiant après l'ajout à la playlist.")
+            raise FpvError("YouTube returned no playlist item ID after adding the video.")
         return response["id"]
 
     def list_my_playlists(self) -> list[dict[str, str | int]]:
@@ -228,7 +229,7 @@ class YouTubeClient:
             request = self._service.playlists().list(
                 part="snippet,status,contentDetails", mine=True, maxResults=50, pageToken=page_token
             )
-            page = _execute_read(request, "La lecture des playlists")
+            page = _execute_read(request, "Listing playlists")
             for item in page.get("items", []):
                 playlist = {
                     "id": item["id"],
@@ -245,9 +246,9 @@ class YouTubeClient:
 
     def channel_title(self) -> str:
         request = self._service.channels().list(part="snippet", mine=True)
-        channels = _execute_read(request, "La lecture de la chaîne").get("items", [])
+        channels = _execute_read(request, "Reading the channel").get("items", [])
         if not channels:
-            raise FpvError("Aucune chaîne YouTube n'est associée à cette autorisation.")
+            raise FpvError("No YouTube channel is associated with this authorization.")
         return channels[0]["snippet"]["title"]
 
 

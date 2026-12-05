@@ -13,7 +13,7 @@ def ffmpeg_binaries() -> tuple[Path, Path]:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
-        pytest.skip("ffmpeg et ffprobe sont nécessaires pour les tests de rendu")
+        pytest.skip("Rendering tests require ffmpeg and ffprobe")
     return Path(ffmpeg), Path(ffprobe)
 
 

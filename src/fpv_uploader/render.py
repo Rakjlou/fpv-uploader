@@ -12,23 +12,23 @@ from .media import count_video_packets, media_duration, probe
 from .tracks import Track
 
 class RenderError(FpvError):
-    """Échec du rendu ou de la vérification du fichier monté."""
+    """Rendering or verification of the rendered file failed."""
 
 
 class FrameSource(Protocol):
-    """Images brutes RGB des panneaux et géométrie de la toile (voir overlay.OverlayRenderer)."""
+    """Raw RGB frames for the panels and canvas geometry (see overlay.OverlayRenderer)."""
 
     n_frames: int
     fps: int
-    size: tuple[int, int]        # toile complète
-    video_box: tuple[int, int, int]  # x, largeur, hauteur de la vidéo sur la toile
+    size: tuple[int, int]        # full canvas
+    video_box: tuple[int, int, int]  # x position, width, and height of the video on the canvas
 
     def render(self, k: int) -> bytes: ...
 
 
 def build_filtergraph(n_tracks: int, duration: float, crossfade: float, fade_out: float) -> str:
     if n_tracks < 1:
-        raise RenderError("Le rendu nécessite au moins un morceau.")
+        raise RenderError("Rendering requires at least one track.")
 
     audio_labels = [f"[a{i}]" for i in range(1, n_tracks + 1)]
     filters = [
@@ -64,12 +64,12 @@ def build_command(
     command.extend([
         "-filter_complex", filters,
         "-map", "0:v:0", "-map", "[aout]",
-        # Le DVR perd environ 15 % des images (paquets AVI vides). La copie du flux
-        # conserve les horodatages fiables et la durée exacte. Garder la cadence
-        # d'origine, sans -r ni réencodage à cadence fixe.
+        # The DVR drops about 15% of frames, leaving empty AVI packets. Stream copying
+        # preserves reliable timestamps and the exact duration. Keep the original frame
+        # timing by avoiding -r and fixed-frame-rate re-encoding.
         "-c:v", "copy", "-c:a", "aac", "-b:a", cfg.audio_bitrate,
-        # La source ne stocke aucun SAR. En copie de flux, seul le conteneur MOV
-        # porte le rapport 4:3 (SAR 16:15 et DAR 4:3 vérifiés en sortie).
+        # The source stores no SAR. With stream copying, only the MOV container
+        # carries the 4:3 aspect ratio (SAR of 16:15 and DAR of 4:3 verified in the output).
         "-aspect", cfg.aspect, "-movflags", "+faststart",
         "-t", f"{duration:.6f}", "-f", "mov", str(output_part),
     ])
@@ -80,7 +80,7 @@ def build_overlay_command(
     ffmpeg: Path, source: Path, track_paths: list[Path], duration: float, cfg: Config, output_part: Path,
     frames: FrameSource,
 ) -> list[str]:
-    """Vidéo mise à l'échelle sur la toile des panneaux, reçus en images brutes sur l'entrée standard."""
+    """Scale the video onto the panel canvas, with raw panel frames supplied on standard input."""
     width, height = frames.size
     x, video_w, video_h = frames.video_box
     command = [str(ffmpeg), "-nostdin", "-hide_banner", "-y", "-i", str(source)]
@@ -107,22 +107,22 @@ def build_overlay_command(
 
 def _check_audio(audio: list[dict], duration: float) -> None:
     if len(audio) != 1 or audio[0].get("codec_name") != "aac":
-        raise FpvError("Un seul flux audio aac est attendu.")
+        raise FpvError("Expected exactly one AAC audio stream.")
     try:
         audio_duration = float(audio[0]["duration"])
     except (KeyError, TypeError, ValueError) as exc:
-        raise FpvError("Durée du flux audio indisponible.") from exc
+        raise FpvError("Audio stream duration is unavailable.") from exc
     if not round(abs(audio_duration - duration), 6) < 0.1:
-        raise FpvError(f"Durée audio de {audio_duration:.6f} s, écart attendu inférieur à 0,1 s avec {duration:.6f} s.")
+        raise FpvError(f"Audio duration is {audio_duration:.6f} s and must differ from {duration:.6f} s by less than 0.1 s.")
 
 
 def _output_streams(ffprobe: Path, output: Path, codec: str, duration: float) -> dict:
-    """Vérifie un seul flux vidéo du codec attendu et la piste audio ; renvoie le flux vidéo."""
+    """Verify that there is one video stream with the expected codec and check the audio. Return the video stream."""
     streams = probe(ffprobe, output).get("streams", [])
     video = [stream for stream in streams if stream.get("codec_type") == "video"]
     audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
     if len(video) != 1 or video[0].get("codec_name") != codec:
-        raise FpvError(f"Un seul flux vidéo {codec} est attendu.")
+        raise FpvError(f"Expected exactly one {codec} video stream.")
     _check_audio(audio, duration)
     return video[0]
 
@@ -130,11 +130,11 @@ def _output_streams(ffprobe: Path, output: Path, codec: str, duration: float) ->
 def _validate_overlay_output(ffprobe: Path, output: Path, duration: float, frames: FrameSource) -> None:
     video = _output_streams(ffprobe, output, "h264", duration)
     if (video.get("width"), video.get("height")) != frames.size:
-        raise FpvError(f"Définition {video.get('width')}x{video.get('height')}, {frames.size[0]}x{frames.size[1]} attendu.")
+        raise FpvError(f"Got {video.get('width')}x{video.get('height')} resolution, expected {frames.size[0]}x{frames.size[1]}.")
     count = count_video_packets(ffprobe, output)
     expected = duration * frames.fps
     if abs(count - expected) > 2:
-        raise FpvError(f"{count} images vidéo, environ {expected:.0f} attendues.")
+        raise FpvError(f"Got {count} video frame(s), expected about {expected:.0f}.")
 
 
 def _validate_output(
@@ -144,7 +144,9 @@ def _validate_output(
 
     output_packets = count_video_packets(ffprobe, output)
     if output_packets != source_packets:
-        raise FpvError(f"Nombre de paquets vidéo différent de la source ({output_packets}, attendu {source_packets}).")
+        raise FpvError(
+            f"Video packet count differs from the source (got {output_packets} packet(s), expected {source_packets})."
+        )
 
 
 def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable[[int, int], None] | None) -> None:
@@ -157,7 +159,7 @@ def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable
             try:
                 proc.stdin.write(frames.render(k))
             except OSError:
-                break  # ffmpeg s'est arrêté : son code de sortie et le contrôle du rendu disent pourquoi
+                break  # ffmpeg stopped. Check its exit code and the rendered file to find out why.
             if progress is not None:
                 progress(k + 1, frames.n_frames)
     finally:
@@ -183,27 +185,27 @@ def render_video(
     name: str | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> Path:
-    """Monte la vidéo avec sa bande-son. Sans overlay, le flux vidéo est copié tel quel ; avec, il est
-    réencodé en H.264 1920x1080 avec les panneaux de télémétrie."""
+    """Render the video with its soundtrack. Copy the video stream as is when there is no overlay.
+    With an overlay, re-encode it as 1920x1080 H.264 with the telemetry panels."""
     try:
         source_info = probe(ffprobe, source)
         source_packets = count_video_packets(ffprobe, source) if overlay is None else 0
     except FpvError as exc:
-        raise RenderError(f"Impossible d'analyser la source {source} : {exc}") from exc
+        raise RenderError(f"Cannot analyze source {source}: {exc}") from exc
 
     try:
         duration = media_duration(source_info)
     except (KeyError, TypeError, ValueError) as exc:
-        raise RenderError(f"Durée de la source indisponible pour {source}.") from exc
+        raise RenderError(f"Source duration is unavailable for {source}.") from exc
     if not math.isfinite(duration) or duration <= 0:
-        raise RenderError(f"Durée de la source invalide pour {source}.")
+        raise RenderError(f"Invalid source duration for {source}.")
 
     source_codec = next(
         (stream.get("codec_name") for stream in source_info.get("streams", []) if stream.get("codec_type") == "video"),
         None,
     )
     if not source_codec:
-        raise RenderError(f"Codec du premier flux vidéo indisponible pour {source}.")
+        raise RenderError(f"Cannot determine the codec of the first video stream in {source}.")
 
     output = cfg.output_dir / f"{name or source.stem}.mov"
     output_part = output.with_suffix(".mov.part")
@@ -220,10 +222,10 @@ def render_video(
     except subprocess.CalledProcessError as exc:
         output_part.unlink(missing_ok=True)
         stderr = "\n".join((exc.stderr or "").splitlines()[-20:])
-        raise RenderError(f"ffmpeg a échoué pour {source} (code {exc.returncode}).\n{stderr}") from exc
+        raise RenderError(f"ffmpeg failed for {source} (exit code {exc.returncode}).\n{stderr}") from exc
     except OSError as exc:
         output_part.unlink(missing_ok=True)
-        raise RenderError(f"Impossible de rendre {source} vers {output} : {exc}") from exc
+        raise RenderError(f"Cannot render {source} to {output}: {exc}") from exc
 
     try:
         if overlay is None:
@@ -232,5 +234,5 @@ def render_video(
             _validate_overlay_output(ffprobe, output, duration, overlay)
     except FpvError as exc:
         output.unlink(missing_ok=True)
-        raise RenderError(f"Contrôle du rendu {output} : {exc}") from exc
+        raise RenderError(f"Verification failed for rendered video {output}: {exc}") from exc
     return output

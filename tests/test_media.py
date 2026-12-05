@@ -38,7 +38,7 @@ def test_probe_generated_video(tmp_path: Path) -> None:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
-        pytest.skip("ffmpeg et ffprobe sont nécessaires pour ce test")
+        pytest.skip("This test requires ffmpeg and ffprobe")
 
     path = tmp_path / "test video.avi"
     subprocess.run(
@@ -70,11 +70,11 @@ def test_probe_generated_video(tmp_path: Path) -> None:
 
 
 def test_probe_reports_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
-    error = subprocess.CalledProcessError(1, ["ffprobe"], stderr="média illisible")
+    error = subprocess.CalledProcessError(1, ["ffprobe"], stderr="unreadable media")
 
     def fail(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise error
 
     monkeypatch.setattr(subprocess, "run", fail)
-    with pytest.raises(FpvError, match="média illisible"):
+    with pytest.raises(FpvError, match="unreadable media"):
         probe(Path("ffprobe"), Path("bad.avi"))

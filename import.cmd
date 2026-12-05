@@ -1,7 +1,7 @@
 @echo off
-rem Double-clic : lance import.ps1 (memes options)
+rem Double-click to run import.ps1. Command-line options are forwarded.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0import.ps1" %*
 set "RC=%ERRORLEVEL%"
-rem Garde la fenetre ouverte apres un double-clic depuis l explorateur
+rem Keep the window open after a double-click in File Explorer
 echo %cmdcmdline% | find /i "%~0" >nul && pause
 exit /b %RC%

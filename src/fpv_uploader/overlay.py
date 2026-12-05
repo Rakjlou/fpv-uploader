@@ -1,8 +1,8 @@
-"""Panneaux de télémétrie dessinés de part et d'autre de la vidéo 4:3 (toile 1920 x 1080).
+"""Telemetry panels on either side of the 4:3 video on a 1920 x 1080 canvas.
 
-Gauche : sticks (mode 2) puis courbes glissantes POWER (A / V) et SIGNAL (dBm).
-Droite : drone 3D (attitude), vitesse de rotation, facteur de charge, régime des 4 moteurs, pics.
-Chaque image est calculée uniquement à partir de son instant : le rendu est reproductible.
+The left panel shows the sticks (mode 2), followed by scrolling POWER (A / V) and SIGNAL (dBm) graphs.
+The right panel shows the drone's 3D attitude, rotation rate, load factor, all four motor speeds, and peaks.
+Each frame depends only on its timestamp, so rendering is reproducible.
 """
 import math
 from pathlib import Path
@@ -31,7 +31,7 @@ RPM_FULL_SCALE = 55000
 FONT_PATH = Path(__file__).with_name("assets") / "Barlow-Medium.ttf"
 
 
-# ---------------------------------------------------------------------------------------------- drone 3D
+# ---------------------------------------------------------------------------------------------- 3D drone
 def _cyl(cx, cy, r, z0, z1, n=20):
     faces = []
     for k in range(n):
@@ -49,14 +49,14 @@ def _box(x0, x1, y0, y1, z0, z1):
 
 ARM = 0.55
 DUCT_R = 0.42
-# repère corps : x vers l'avant, y vers la gauche, z vers le haut
+# Body axes point forward (x), left (y), and up (z)
 MESH: list[tuple[np.ndarray, tuple[int, int, int]]] = []
 for _sx, _sy in [(1, 1), (1, -1), (-1, 1), (-1, -1)]:
     MESH += [(np.array(f), ACC if _sx > 0 else GREY) for f in _cyl(_sx * ARM, _sy * ARM, DUCT_R, -0.08, 0.12)]
 MESH += [(np.array(f), (60, 64, 70)) for f in _box(-0.32, 0.32, -0.22, 0.22, -0.06, 0.06)]
-MESH += [(np.array(f), (40, 40, 44)) for f in _box(0.18, 0.40, -0.10, 0.10, 0.06, 0.24)]   # nacelle caméra
-MESH += [(np.array(f), CYAN) for f in _box(0.40, 0.43, -0.05, 0.05, 0.12, 0.20)]           # objectif
-# ordre des moteurs Betaflight (quad X) : 0 arrière droit, 1 avant droit, 2 arrière gauche, 3 avant gauche
+MESH += [(np.array(f), (40, 40, 44)) for f in _box(0.18, 0.40, -0.10, 0.10, 0.06, 0.24)]   # camera housing
+MESH += [(np.array(f), CYAN) for f in _box(0.40, 0.43, -0.05, 0.05, 0.12, 0.20)]           # lens
+# Betaflight quad X motor order is 0 rear right, 1 front right, 2 rear left, 3 front left
 PROPS = [(sx * ARM, sy * ARM) for sx, sy in [(-1, -1), (1, -1), (-1, 1), (1, 1)]]
 _ANGLES = 2 * np.pi * np.arange(20) / 20
 DISCS = np.array([[(px + 0.36 * math.cos(a), py + 0.36 * math.sin(a), 0.02) for a in _ANGLES] for px, py in PROPS])
@@ -73,7 +73,7 @@ _RING = np.array([[1.6 * math.cos(2 * math.pi * k / 48), 1.6 * math.sin(2 * math
 
 
 def attitude_matrix(qx: float, qy: float, qz: float) -> np.ndarray:
-    """Matrice corps -> Terre du quaternion Betaflight (w >= 0), cap neutralisé : on regarde toujours de derrière."""
+    """Convert the Betaflight quaternion (w >= 0) to a body-to-Earth matrix, removing heading to keep the rear view."""
     qw = math.sqrt(max(0.0, 1 - qx * qx - qy * qy - qz * qz))
     r = np.array([
         [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy)],
@@ -85,7 +85,7 @@ def attitude_matrix(qx: float, qy: float, qz: float) -> np.ndarray:
 
 
 def _project(points: np.ndarray, centre: float, scale: float):
-    """Projection perspective de la caméra de poursuite. points (..., 3) -> (..., 2) pixels et profondeur."""
+    """Project chase camera points (..., 3) to pixel coordinates (..., 2) and depth."""
     rel = points - CAM
     z = rel @ FWD
     return np.stack([centre + scale * (rel @ RIGHT) / z, centre - scale * (rel @ UP) / z], -1), z
@@ -95,7 +95,7 @@ DRONE_SIZE = 230
 
 
 def _ground_layer(size: int) -> Image.Image:
-    """Anneau de sol fixe dans le repère Terre, dessiné une seule fois."""
+    """Draw a fixed ground ring in the Earth frame once."""
     layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     c, scale = size / 2, size * 1.05
@@ -138,7 +138,7 @@ def _draw_drone(img: Image.Image, ground: Image.Image, quat, motor, cx: int, cy:
     img.paste(layer, (cx - size // 2, cy - size // 2), layer)
 
 
-# ---------------------------------------------------------------------------------------------- moteur de rendu
+# ---------------------------------------------------------------------------------------------- renderer
 def _nice(lo: float, hi: float, step: float) -> tuple[float, float]:
     a, b = math.floor(lo / step) * step, math.ceil(hi / step) * step
     return (a, b) if b > a else (a, a + step)
@@ -147,7 +147,7 @@ def _nice(lo: float, hi: float, step: float) -> tuple[float, float]:
 GRAPH_X0, GRAPH_X1 = 46, 194
 STICK_R = 85
 STICKS_Y = (160, 390)
-GRAPHS = (  # (y, titre, [(série, couleur, unité, côté, décimales)])
+GRAPHS = (  # (y, title, [(series, color, unit, side, decimal places)])
     (540, "POWER", [("amps", ACC, "A", "left", 1), ("volts", CYAN, "V", "right", 2)]),
     (800, "SIGNAL", [("dbm", GREEN, "dBm", "left", 0)]),
 )
@@ -156,7 +156,7 @@ MOTOR_DISPLAY = ((3, "FL"), (1, "FR"), (2, "RL"), (0, "RR"))
 
 
 class OverlayRenderer:
-    """Panneaux image par image. Toutes les données sont ramenées à la cadence vidéo à la construction."""
+    """Frame-by-frame panels. Resample all data to the video frame rate at initialization."""
 
     fps = FPS
     size = (W, H)
@@ -168,7 +168,7 @@ class OverlayRenderer:
         self.f_val = ImageFont.truetype(str(FONT_PATH), 30)
         self.f_small = ImageFont.truetype(str(FONT_PATH), 15)
 
-        # indice i = image k + TRAIL : les TRAIL images avant la vidéo servent aux traînées des sticks
+        # Index i = frame k + TRAIL. The TRAIL frames before the video fill the stick trails.
         n = TRAIL + self.n_frames
         fc = np.asarray(clock.to_fc(first_pts + np.arange(-TRAIL, self.n_frames) / FPS))
         self.covered = np.zeros(n, dtype=bool)
@@ -185,14 +185,14 @@ class OverlayRenderer:
                 if values is not None:
                     self.data[key][inside] = values[nearest]
 
-        # pics cumulés depuis le début de la vidéo
+        # Running peaks from the start of the video
         def peak(values):
             v = np.nan_to_num(values, nan=0.0)
             v[:TRAIL] = 0
             return np.maximum.accumulate(v)
         self.peak_rate, self.peak_g = peak(self.data["rate"]), peak(self.data["gforce"])
 
-        # courbes : ordonnées en pixels, calculées une fois ; NaN hors journaux
+        # Compute the graphs' y coordinates in pixels once. Use NaN outside the logs.
         self.ranges, self.curves = {}, {}
         for y0, _, items in GRAPHS:
             top, bottom = y0 + 46, y0 + 206
@@ -215,7 +215,7 @@ class OverlayRenderer:
     def covered_frames(self) -> int:
         return int(self.covered[TRAIL:].sum())
 
-    # ------------------------------------------------------------------------------------------ fond fixe
+    # ------------------------------------------------------------------------------------------ static background
     def _background(self) -> Image.Image:
         img = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(img)
@@ -253,7 +253,7 @@ class OverlayRenderer:
             d.text((bx + BAR_W // 2, 862), name, font=self.f_small, fill=DIM, anchor="mt")
         return img
 
-    # ------------------------------------------------------------------------------------------ image
+    # ------------------------------------------------------------------------------------------ frame
     def _stick_points(self, i: int):
         yaw, thr, roll, pitch = self.data["sticks"][i]
         return (yaw, thr * 2 - 1), (roll, pitch)
@@ -265,7 +265,7 @@ class OverlayRenderer:
         d = ImageDraw.Draw(img)
         cx = PANEL // 2
 
-        # sticks et traînées
+        # Sticks and trails
         has_sticks = live and np.isfinite(self.data["sticks"][i]).all()
         trails = ([], [])
         if has_sticks:
@@ -284,7 +284,7 @@ class OverlayRenderer:
             x, y = cx + px * reach, cy - py * reach
             d.ellipse([x - 11, y - 11, x + 11, y + 11], fill=ACC, outline=FG, width=2)
 
-        # courbes glissantes
+        # Scrolling graphs
         i0 = i - self.span
         first = max(i0, 0)
         for y0, _, items in GRAPHS:
@@ -300,7 +300,7 @@ class OverlayRenderer:
                 xs = self.graph_x[first - i0:]
                 segment = []
                 for x, y in zip(xs, ys):
-                    if y != y:  # NaN : trou entre deux journaux
+                    if y != y:  # NaN marks a gap between logs
                         if len(segment) > 1:
                             d.line(segment, fill=colour, width=2)
                         segment = []
@@ -309,7 +309,7 @@ class OverlayRenderer:
                 if len(segment) > 1:
                     d.line(segment, fill=colour, width=2)
 
-        # panneau droit
+        # Right panel
         x0 = W - PANEL
         rx = x0 + PANEL // 2
         quat = self.data["quat"][i] if live and np.isfinite(self.data["quat"][i]).all() else None

@@ -17,13 +17,13 @@ def audio_files(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
-        pytest.skip("ffmpeg et ffprobe sont nécessaires pour générer les morceaux")
+        pytest.skip("Generating tracks requires ffmpeg and ffprobe")
 
     directory = tmp_path_factory.mktemp("tracks")
     for frequency, filename, metadata in (
-        (440, "Avec tags - Autre.mp3", ["-metadata", "title=Écho", "-metadata", "artist=Les Ondes"]),
-        (550, "Titre - Artiste.mp3", []),
-        (660, "Sans séparateur.MP3", []),
+        (440, "Has Tags - Other.mp3", ["-metadata", "title=Echo ©", "-metadata", "artist=Sound Waves"]),
+        (550, "Title - Artist.mp3", []),
+        (660, "No Separator.MP3", []),
     ):
         subprocess.run(
             [
@@ -45,9 +45,9 @@ def cfg(tmp_path: Path, audio_files: tuple[Path, Path]) -> Config:
 @pytest.fixture
 def catalog() -> list[Track]:
     return [
-        Track("Titre - Artiste.mp3", "Titre", "Artiste", 12.0, "youtube-audio-library"),
-        Track("Sans séparateur.MP3", "Sans séparateur", "Unknown", 12.0, "youtube-audio-library"),
-        Track("Avec tags - Autre.mp3", "Écho", "Les Ondes", 12.0, "youtube-audio-library"),
+        Track("Title - Artist.mp3", "Title", "Artist", 12.0, "youtube-audio-library"),
+        Track("No Separator.MP3", "No Separator", "Unknown", 12.0, "youtube-audio-library"),
+        Track("Has Tags - Other.mp3", "Echo ©", "Sound Waves", 12.0, "youtube-audio-library"),
     ]
 
 
@@ -61,7 +61,7 @@ def test_load_and_validate_keep_catalog_order(cfg: Config, catalog: list[Track])
 
     assert loaded == catalog
     assert validate_tracks(cfg, loaded) == catalog
-    assert loaded[0].path(cfg) == cfg.tracks_dir / "Titre - Artiste.mp3"
+    assert loaded[0].path(cfg) == cfg.tracks_dir / "Title - Artist.mp3"
 
 
 def test_validate_lists_every_file_without_entry(cfg: Config, catalog: list[Track]) -> None:
@@ -69,15 +69,15 @@ def test_validate_lists_every_file_without_entry(cfg: Config, catalog: list[Trac
         validate_tracks(cfg, catalog[:1])
 
     message = str(exc_info.value)
-    assert "Sans séparateur.MP3" in message
-    assert "Avec tags - Autre.mp3" in message
+    assert "No Separator.MP3" in message
+    assert "Has Tags - Other.mp3" in message
     assert "fpv-uploader tracks sync" in message
 
 
 def test_validate_reports_bad_license(cfg: Config, catalog: list[Track]) -> None:
     catalog[0] = replace(catalog[0], license="cc-by")
 
-    with pytest.raises(TracksError, match=r"Titre - Artiste\.mp3.*licence.*cc-by"):
+    with pytest.raises(TracksError, match=r"Title - Artist\.mp3.*license.*cc-by"):
         validate_tracks(cfg, catalog)
 
 
@@ -86,7 +86,7 @@ def test_validate_warns_and_excludes_orphan(cfg: Config, catalog: list[Track]) -
     warnings: list[str] = []
 
     assert validate_tracks(cfg, [orphan, *catalog], warnings=warnings) == catalog
-    assert warnings == ["Entrée orpheline ignorée : Absent.mp3"]
+    assert warnings == ["Skipped orphaned tracks.yaml entry: Absent.mp3"]
 
 
 def test_validate_crossfade_minimum(cfg: Config, catalog: list[Track]) -> None:
@@ -94,14 +94,14 @@ def test_validate_crossfade_minimum(cfg: Config, catalog: list[Track]) -> None:
     assert validate_tracks(cfg, catalog) == catalog
 
     catalog[0] = replace(catalog[0], duration=catalog[0].duration - 0.01)
-    with pytest.raises(TracksError, match=r"Titre - Artiste\.mp3.*durée trop courte.*10 s"):
+    with pytest.raises(TracksError, match=r"Title - Artist\.mp3.*duration too short.*10 s"):
         validate_tracks(cfg, catalog)
 
 
 def test_validate_groups_errors(cfg: Config, catalog: list[Track]) -> None:
     cfg.tracks_file.write_text(
         "tracks:\n"
-        "- file: Titre - Artiste.mp3\n"
+        "- file: Title - Artist.mp3\n"
         "  title:\n"
         "  artist: ' '\n"
         "  duration: 0\n"
@@ -113,7 +113,7 @@ def test_validate_groups_errors(cfg: Config, catalog: list[Track]) -> None:
         validate_tracks(cfg, load_tracks(cfg))
 
     message = str(exc_info.value)
-    for part in (catalog[1].file, catalog[2].file, "licence", "title", "artist", "durée", "Aucun morceau utilisable"):
+    for part in (catalog[1].file, catalog[2].file, "license", "title", "artist", "duration", "No usable tracks"):
         assert part in message
 
 
@@ -121,8 +121,8 @@ def test_sync_adds_and_preserves_existing_entries(
     cfg: Config, audio_files: tuple[Path, Path], catalog: list[Track]
 ) -> None:
     _, ffprobe = audio_files
-    manual = replace(catalog[0], title="Titre corrigé", artist="Artiste corrigé", duration=11.2, license="cc-by")
-    orphan = replace(catalog[0], file="Ancien morceau.mp3")
+    manual = replace(catalog[0], title="Corrected title", artist="Corrected artist", duration=11.2, license="cc-by")
+    orphan = replace(catalog[0], file="Old track.mp3")
     cfg.tracks_file.write_text(
         yaml.safe_dump({"tracks": [asdict(manual), asdict(orphan)]}, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
@@ -131,12 +131,12 @@ def test_sync_adds_and_preserves_existing_entries(
     added = sync_tracks(cfg, ffprobe)
 
     assert [track.file for track in added] == [catalog[2].file, catalog[1].file]
-    assert [(track.title, track.artist) for track in added] == [("Écho", "Les Ondes"), ("Sans séparateur", "Unknown")]
+    assert [(track.title, track.artist) for track in added] == [("Echo ©", "Sound Waves"), ("No Separator", "Unknown")]
     assert all(track.license == "youtube-audio-library" for track in added)
     assert [track.duration for track in added] == [
         round(media_duration(probe(ffprobe, track.path(cfg))), 2) for track in added
     ]
-    assert load_tracks(cfg) == [orphan, *added, manual]
+    assert load_tracks(cfg) == [*added, orphan, manual]
     entries = yaml.safe_load(cfg.tracks_file.read_text(encoding="utf-8"))["tracks"]
     assert all(list(entry) == ["file", "title", "artist", "duration", "license"] for entry in entries)
     assert list(cfg.tracks_file.parent.glob("*.tmp")) == []
@@ -149,7 +149,7 @@ def test_sync_creates_catalog_and_is_idempotent(cfg: Config, audio_files: tuple[
     original = cfg.tracks_file.read_bytes()
 
     assert len(added) == 3
-    assert (added[-1].title, added[-1].artist) == ("Titre", "Artiste")
+    assert (added[-1].title, added[-1].artist) == ("Title", "Artist")
     assert validate_tracks(cfg, load_tracks(cfg)) == added
     assert sync_tracks(cfg, ffprobe) == []
     assert cfg.tracks_file.read_bytes() == original
@@ -165,9 +165,9 @@ def test_cli_tracks_sync(cfg: Config, capsys: pytest.CaptureFixture[str]) -> Non
 
     assert main(command) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "Écho — Les Ondes",
-        "Sans séparateur — Unknown (artiste inconnu)",
-        "Titre — Artiste",
+        "Echo © — Sound Waves",
+        "No Separator — Unknown (unknown artist)",
+        "Title — Artist",
     ]
     assert main(command) == 0
-    assert capsys.readouterr().out == "tracks.yaml est à jour\n"
+    assert capsys.readouterr().out == "tracks.yaml is up to date\n"

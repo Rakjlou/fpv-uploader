@@ -1,132 +1,133 @@
 # fpv-uploader
 
-Cet outil en ligne de commande pour Windows remplace l’audio des vidéos DVR FPV par des morceaux de `tracks/`.  
-Il numérote les vols et publie les vidéos sur YouTube.  
-Chaque nouvelle vidéo est ajoutée en tête de la playlist configurée, « Tiny Whoop Sessions » pour ce projet.
+This Windows command-line tool replaces the audio in FPV DVR videos with tracks from `tracks/`.\
+It numbers flights and publishes the videos to YouTube.\
+Each new video goes at the top of the configured playlist, "Tiny Whoop Sessions" for this project.
 
-## Installation sous Windows
+## Windows installation
 
-1. Installez uv et FFmpeg.
+1. Install uv and FFmpeg.
 
    ```powershell
    winget install --id astral-sh.uv -e
    winget install --id Gyan.FFmpeg -e
    ```
 
-   uv installe automatiquement une version compatible de Python (3.12 ou plus) si nécessaire.
-   Pour installer Python séparément, utilisez `winget install --id Python.Python.3.12 -e`.
+   uv automatically installs a compatible version of Python (3.12 or later) if needed.
+   To install Python separately, run `winget install --id Python.Python.3.12 -e`.
 
-2. Dans un nouveau terminal, vérifiez FFmpeg avec `ffmpeg -version`.
-   Si FFmpeg ou ffprobe est absent du `PATH`, indiquez le chemin de son exécutable dans
-   `ffmpeg_path` ou `ffprobe_path` dans la configuration créée à l’étape suivante.
+2. In a new terminal, check FFmpeg with `ffmpeg -version`.
+   If FFmpeg or ffprobe is missing from `PATH`, set `ffmpeg_path` or `ffprobe_path` to the path
+   of its executable in the configuration file you create in the next step.
 
-3. Depuis la racine du dépôt, installez les dépendances et créez la configuration locale.
+3. From the repository root, install the dependencies and create the local configuration.
 
    ```powershell
    uv sync
    copy config.example.yaml config.yaml
    ```
 
-## Utilisation
+## Usage
 
-Placez les vidéos source dans `videos/` et les morceaux de la Bibliothèque audio YouTube dans `tracks/`.
-Pour publier, renseignez `playlist_id` et configurez l’accès à YouTube.
+Put source videos in `videos/` and tracks from the YouTube Audio Library in `tracks/`.
+To publish videos, set `playlist_id` and set up YouTube access.
 
-Raccourcis : double-cliquez sur **`upload.cmd`** (la fenêtre reste ouverte à la fin), ou lancez `.\upload.ps1`
-depuis PowerShell. Les deux exécutent `uv run fpv-uploader run` depuis le dossier du projet et acceptent les mêmes
+Double-click **`upload.cmd`** (the window stays open when it finishes), or run `.\upload.ps1`
+from PowerShell. Both run `uv run fpv-uploader run` from the project folder and accept the same
 options (`--dry-run`, `--unlisted`, `--state …`).
 
-De même, **`import.cmd`** lance `fpv-uploader import` (options `--keep`, `--port`, `--sd`), et
-**`import-upload.cmd`** enchaîne les deux : import du vol, message « you can unplug the drone », appui sur Entrée,
-puis montage et upload (ses options, comme `--unlisted`, vont à l’upload). Si l’import échoue, rien n’est uploadé.
+**`import.cmd`** runs `fpv-uploader import` (with options `--keep`, `--port`, and `--sd`).
+**`import-upload.cmd`** runs both commands. It imports the flight, tells you when you can unplug the drone,
+and waits for you to press Enter before editing and uploading. Options such as `--unlisted` apply to the upload.
+If the import fails, nothing is uploaded.
 
-| Commande | Effet |
+| Command | What it does |
 | --- | --- |
-| `uv run fpv-uploader run --dry-run` | Produit les MOV dans `output/` et affiche le titre, la durée, les morceaux et la description, sans appeler YouTube, déplacer les sources ni écrire l’état. |
-| `uv run fpv-uploader run` | Monte et publie les vidéos en mode public, puis les ajoute à la playlist. |
-| `uv run fpv-uploader run --unlisted --state test_state.json` | Publie en mode non répertorié avec un fichier d’état distinct. Les sources traitées sont déplacées dans `done/`. |
-| `uv run fpv-uploader import` | Importe un vol : télécharge la blackbox du drone branché en USB, copie la vidéo de la carte SD du DVR dans un nouveau dossier `videos/vol_…`, vérifie les copies, puis efface la vidéo de la carte et la flash du drone. `--keep` n’efface rien ; `--port COM4` et `--sd F:\` forcent la détection. |
-| `uv run fpv-uploader tracks sync` | Ajoute les nouveaux morceaux à `tracks.yaml` et conserve les entrées existantes. |
-| `uv run fpv-uploader auth` | Autorise ou renouvelle l’accès à YouTube si nécessaire et affiche la chaîne connectée. |
-| `uv run fpv-uploader playlists` | Liste les playlists du compte avec leur identifiant, leur titre, leur visibilité et leur nombre de vidéos. |
+| `uv run fpv-uploader run --dry-run` | Renders MOV files in `output/` and shows the title, duration, tracks, and description. It makes no calls to YouTube, leaves the sources in place, and writes no state file. |
+| `uv run fpv-uploader run` | Renders and publishes the videos as public, then adds them to the playlist. |
+| `uv run fpv-uploader run --unlisted --state test_state.json` | Publishes videos as unlisted and uses a separate state file. Moves processed sources to `done/`. |
+| `uv run fpv-uploader import` | Downloads the blackbox logs from the USB-connected drone and copies the video from the DVR's SD card to a new `videos/flight_<timestamp>` folder. It verifies both copies, then deletes the video from the SD card and erases the drone's blackbox flash. `--keep` preserves both originals. Use `--port COM4` and `--sd F:\` to override auto-detection. |
+| `uv run fpv-uploader tracks sync` | Adds new tracks to `tracks.yaml` and preserves existing entries. |
+| `uv run fpv-uploader auth` | Authorizes or renews YouTube access as needed and shows the connected channel. |
+| `uv run fpv-uploader playlists` | Lists the account's playlists with their IDs, titles, visibility, and video counts. |
 
-## Fonctionnement
+## How it works
 
-- **Sources.** Dans `videos/`, une vidéo seule est traitée telle quelle. Un dossier contenant **une** vidéo et des journaux blackbox (`.bbl`, `.bfl`) est un dossier de vol : la vidéo reçoit les panneaux de télémétrie. Un dossier sans journaux voit ses vidéos traitées normalement. Un dossier avec plusieurs vidéos et des journaux, ou des journaux sans vidéo, arrête tout avant le moindre traitement.
-- **Dossier de vol.** Les journaux sont décodés (doublons comme `btfl_all.bbl` ignorés ; ils doivent venir d’une seule mise sous tension du drone). La vidéo est synchronisée automatiquement en comparant le mouvement de l’image au gyroscope : recherche de tous les décalages possibles (vidéo démarrée avant ou après le drone) et de la dérive d’horloge, puis vérification par fenêtres de 10 s. Une synchronisation ambiguë ou incohérente est une erreur : la vidéo n’est pas produite. Le montage est réencodé en H.264 1920×1080 (libx264, reproductible) : vidéo 4:3 au centre, sticks et courbes POWER/SIGNAL à gauche, drone 3D, rotation, facteur de charge et moteurs à droite. Les chapitres YouTube (un par vol d’au moins 10 s, au moins 3) sont ajoutés à la description, à la place de `{chapters}` ou à la fin. Après publication, tout le dossier passe dans `done/`.
-- **Ordre.** Le tri naturel se fait sur les noms de fichiers, sans tenir compte de la casse ni des dates. Par exemple, `PICT2.AVI` passe avant `PICT10.AVI`.
-- **Numérotation.** `start_index` initialise le compteur quand le fichier d’état est absent. Dès sa création au premier upload réussi, le fichier d’état fait foi. Un index est consommé uniquement après un upload réussi.
-- **Bande-son.** `random` tire les morceaux au hasard en évitant les répétitions immédiates s’il y a plusieurs morceaux. `loop` suit l’ordre de `tracks.yaml` et reprend au morceau suivant grâce au curseur enregistré. Le montage applique un fondu enchaîné entre les morceaux et un fondu de sortie. FFmpeg copie le flux vidéo sans réencodage dans un MOV au format 4:3 par défaut, avec la nouvelle bande-son en AAC.
-- **Playlist et fichiers traités.** La position `0` place la vidéo en tête si la playlist est en tri **Manuel**. Après l’ajout à la playlist, la source passe dans `done/` et le MOV de travail est supprimé. En cas de collision dans `done/`, le nom reçoit un suffixe comme ` (1)`.
-- **Reprise après une interruption.** L’état identifie chaque source par son empreinte SHA-256 et enregistre l’identifiant YouTube dès le succès de l’upload. À la relance, l’outil reprend l’insertion dans la playlist si elle reste à faire, ou déplace simplement la source si l’insertion est déjà enregistrée. Une interruption après la réception du fichier par YouTube mais avant la réponse peut produire un doublon à la relance.
-- **Fichiers ignorés par Git.** `config.yaml`, `client_secret*.json`, `token.json`, `state.json`, `*_state.json`, `videos/`, `tracks/`, `output/`, `done/`, `.venv/`, `__pycache__/`, `*.pyc`, `.pytest_cache/` et `pytest-cache-files-*/`.
+- **Sources.** The tool processes standalone videos in `videos/` as they are. A folder with **one** video and blackbox logs (`.bbl`, `.bfl`) is a flight folder. The tool adds telemetry panels to its video. It processes videos from folders without logs as usual. A folder with logs and either multiple videos or no video stops the run before any processing.
+- **Flight folders.** The tool decodes the blackbox logs and skips duplicates such as `btfl_all.bbl`. The logs must come from a single drone power-on. The tool synchronizes the video automatically by comparing image motion with the gyroscope readings. It searches all possible offsets (the video may have started before or after the drone powered on) and accounts for clock drift, then verifies the alignment in 10-second windows. If the alignment is ambiguous or inconsistent, the tool stops with an error before producing the video. It re-encodes the video as 1920×1080 H.264 with libx264 for reproducible output. The 4:3 video goes in the center, with the sticks and POWER and SIGNAL graphs on the left. The 3D drone, rotation rate, load factor, and motor speeds go on the right. The tool adds YouTube chapters (one per flight of at least 10 seconds, with a minimum of three chapters) at `{chapters}` or at the end of the description. After publishing, it moves the entire flight folder to `done/`.
+- **Order.** Videos are sorted naturally by filename, ignoring case and dates. For example, `PICT2.AVI` comes before `PICT10.AVI`.
+- **Numbering.** `start_index` sets the initial counter when there is no state file. The first successful upload creates the state file, which then determines the next number. An index is used up only after a successful upload.
+- **Soundtrack.** `random` picks tracks at random and avoids immediate repeats when more than one track is available. `loop` follows the order in `tracks.yaml` and uses the saved cursor to resume at the next track. The edit crossfades between tracks and fades out at the end. FFmpeg copies the video stream without re-encoding into a MOV with a default aspect ratio of 4:3 and encodes the new soundtrack as AAC.
+- **Playlist and processed files.** Position `0` puts the video at the top when the playlist sort order is **Manual**. After adding the video to the playlist, the tool moves the source to `done/` and deletes the working MOV. If the name already exists in `done/`, the tool adds a suffix such as ` (1)`.
+- **Resuming after an interruption.** The state file identifies each source by its SHA-256 hash and records the YouTube video ID as soon as the upload succeeds. On the next run, the tool resumes adding the video to the playlist if that step is pending. If the playlist addition is already recorded, it just moves the source. If the run is interrupted after YouTube receives the file but before it responds, the next run may upload a duplicate.
+- **Files ignored by Git.** `config.yaml`, `client_secret*.json`, `token.json`, `state.json`, `*_state.json`, `videos/`, `tracks/`, `output/`, `done/`, `.venv/`, `__pycache__/`, `*.pyc`, `.pytest_cache/`, and `pytest-cache-files-*/`.
 
 ## Configuration
 
-Les chemins relatifs de `config.yaml` partent du dossier qui contient ce fichier.
-Un chemin relatif fourni à `--state` part du dossier courant.
+Relative paths in `config.yaml` are resolved from the folder containing that file.
+A relative path passed to `--state` is resolved from the current working directory.
 
-| Clé | Valeur dans `config.example.yaml` | Rôle |
+| Key | Value in `config.example.yaml` | Purpose |
 | --- | --- | --- |
-| `videos_dir` | `videos` | Dossier des vidéos source. |
-| `video_extensions` | `[".avi"]` | Extensions traitées, sans distinction de casse. |
-| `tracks_dir` | `tracks` | Dossier des fichiers audio. |
-| `tracks_file` | `tracks.yaml` | Catalogue des morceaux et de leurs licences. |
-| `output_dir` | `output` | Dossier des montages MOV. |
-| `done_dir` | `done` | Dossier des sources traitées. |
-| `state_file` | `state.json` | Fichier d’état, remplaçable avec `--state`. |
-| `start_index` | `25` | Premier numéro si le fichier d’état est absent. |
-| `title_template` | `"Air75II - Flight #{n}"` | Gabarit du titre avec `{n}` pour le numéro de vol. |
-| `description_template` | `Music:` suivi de `{tracklist}` à la ligne | Gabarit de la description avec `{tracklist}` et, si souhaité, `{n}` et `{chapters}`. |
-| `tracklist_line` | `"- {title} — {artist}"` | Gabarit d’une ligne de la liste des morceaux. |
-| `chapters_heading` | `"Chapters:"` | Titre placé avant les chapitres (vide pour aucun). |
-| `chapter_intro` | `"Intro"` | Chapitre de 0:00 quand le premier vol commence après 10 s. |
-| `chapter_template` | `"Flight {k}"` | Titre d’un chapitre de vol, `{k}` étant son numéro. |
-| `audio_mode` | `random` | Sélection aléatoire (`random`) ou en boucle (`loop`). |
-| `crossfade_seconds` | `5` | Durée du fondu enchaîné en secondes. À `0`, les morceaux sont concaténés directement. |
-| `fade_out_seconds` | `3` | Durée du fondu de sortie en secondes, plafonnée à la moitié de la vidéo. |
-| `audio_bitrate` | `192k` | Débit de l’audio AAC. |
-| `aspect` | `"4:3"` | Rapport d’image du MOV. |
-| `playlist_id` | `null` | Identifiant de la playlist cible, obligatoire pour publier. |
-| `category_id` | `"22"` | Identifiant de catégorie YouTube. |
-| `notify_subscribers` | `true` | Demande à YouTube de notifier les abonnés. |
-| `made_for_kids` | `false` | Indique si la vidéo est conçue pour les enfants. |
-| `client_secret_file` | `client_secret.json` | Fichier des identifiants du client OAuth. |
-| `token_file` | `token.json` | Fichier du jeton OAuth enregistré. |
-| `ffmpeg_path` | `null` | Chemin de secours si `ffmpeg` est absent du `PATH`. |
-| `ffprobe_path` | `null` | Chemin de secours si `ffprobe` est absent du `PATH`. |
+| `videos_dir` | `videos` | Folder containing source videos. |
+| `video_extensions` | `[".avi"]` | File extensions to process, matched case-insensitively. |
+| `tracks_dir` | `tracks` | Folder containing audio files. |
+| `tracks_file` | `tracks.yaml` | File listing tracks and their licenses. |
+| `output_dir` | `output` | Folder for rendered MOV files. |
+| `done_dir` | `done` | Folder for processed sources. |
+| `state_file` | `state.json` | State file. Use `--state` to override it. |
+| `start_index` | `25` | First flight number if the state file is missing. |
+| `title_template` | `"Air75II - Flight #{n}"` | Title template, with `{n}` for the flight number. |
+| `description_template` | `Music:` followed by `{tracklist}` on the next line | Description template, with `{tracklist}` and optional `{n}` and `{chapters}`. |
+| `tracklist_line` | `"- {title} — {artist}"` | Template for one line of the track list. |
+| `chapters_heading` | `"Chapters:"` | Heading above the chapters. Leave it empty to omit the heading. |
+| `chapter_intro` | `"Intro"` | Chapter at 0:00 when the first flight starts after 10 seconds. |
+| `chapter_template` | `"Flight {k}"` | Flight chapter title, with `{k}` for its number. |
+| `audio_mode` | `random` | Select tracks at random (`random`) or in a loop (`loop`). |
+| `crossfade_seconds` | `5` | Crossfade duration in seconds. At `0`, the tracks are joined directly. |
+| `fade_out_seconds` | `3` | Fade-out duration in seconds, capped at half the video length. |
+| `audio_bitrate` | `192k` | AAC audio bitrate. |
+| `aspect` | `"4:3"` | MOV aspect ratio. |
+| `playlist_id` | `null` | Target playlist ID, required for publishing. |
+| `category_id` | `"22"` | YouTube category ID. |
+| `notify_subscribers` | `true` | Asks YouTube to notify subscribers. |
+| `made_for_kids` | `false` | Indicates whether the video is made for kids. |
+| `client_secret_file` | `client_secret.json` | OAuth client credentials file. |
+| `token_file` | `token.json` | Saved OAuth token file. |
+| `ffmpeg_path` | `null` | Fallback path if `ffmpeg` is missing from `PATH`. |
+| `ffprobe_path` | `null` | Fallback path if `ffprobe` is missing from `PATH`. |
 
-## Configuration de l'API YouTube
+## YouTube API setup
 
-Configuration faite une seule fois, dans la [Google Cloud Console](https://console.cloud.google.com) (écrans de novembre 2026).
+Complete this one-time setup in the [Google Cloud Console](https://console.cloud.google.com). These steps use the screens from November 2026.
 
-1. **Projet et API.** Créez un projet sur <https://console.cloud.google.com/projectcreate> (avec un compte Gmail
-   personnel, sans organisation : « No organization »). Activez **YouTube Data API v3** dans l'API Library
-   (<https://console.cloud.google.com/apis/library>), puis vérifiez sa présence dans
+1. **Project and API.** Create a project at <https://console.cloud.google.com/projectcreate>. With a personal Gmail
+   account, select **No organization**. Enable **YouTube Data API v3** in the API Library
+   (<https://console.cloud.google.com/apis/library>), then confirm that it appears at
    <https://console.cloud.google.com/apis/enabled>.
-   - Un projet supprimé reste 30 jours « en attente de suppression » et compte toujours dans le quota de projets.
-     Il peut être restauré depuis « Manage resources » › **Resources pending deletion** › **Restore**. Après une
-     restauration, les services peuvent mettre un moment à refonctionner.
-2. **Écran de consentement.** Ouvrez **Google Auth platform › Branding** (**Get Started**). Renseignez App name
-   et User support email, choisissez l'audience **External** (Internal exige une organisation Workspace),
-   indiquez une adresse de contact et acceptez la User Data Policy. Ensuite, dans **Audience** › **Test users**,
-   ajoutez le compte Gmail de la chaîne. Le statut reste **Testing**.
-   - Le mode **Personal** (aucune expiration, aucun écran « non validée ») n'est proposé que sur un nouveau projet
-     créé par l'assistant Personal. Ce choix est définitif.
-3. **Client OAuth.** Dans **Google Auth platform › Clients** › **Create Client**, choisissez le type **Desktop app**.
-   **Téléchargez le JSON tout de suite** : le secret n'est téléchargeable qu'à la création (ensuite, utilisez
-   **Add Secret**). Enregistrez-le à la racine du dépôt sous le nom `client_secret.json`. Ce fichier est ignoré par git.
-4. **Première autorisation.** Lancez `uv run fpv-uploader auth`. Le navigateur s'ouvre : choisissez le compte de la
-   chaîne et acceptez l'écran « application non validée » (c'est votre propre application). Le jeton est enregistré
-   dans `token.json`, lui aussi ignoré par git.
-5. **Playlist.** Lancez `uv run fpv-uploader playlists`, puis copiez l'ID de « Tiny Whoop Sessions » dans
-   `playlist_id` de `config.yaml`. La playlist doit être en tri **Manuel** dans YouTube Studio.
-6. **Mode Test.** L'application reste en mode Test : le refresh token expire 7 jours après chaque autorisation.
-   L'outil le détecte, rouvre le navigateur pour réautoriser, puis continue.
+   - A deleted project stays pending deletion for 30 days and still counts toward your project quota.
+     To restore it, go to **Manage resources** › **Resources pending deletion** › **Restore**.
+     Services may take a while to work again after you restore a project.
+2. **Consent screen.** Open **Google Auth platform › Branding** (**Get Started**). Fill in **App name**
+   and **User support email**, select the **External** audience (**Internal** requires a Workspace organization),
+   enter a contact email address, and accept the User Data Policy. Then go to **Audience** › **Test users**
+   and add the channel's Gmail account. The status stays **Testing**.
+   - **Personal** mode is available only for new projects created with the Personal setup wizard. Tokens
+     do not expire and the unverified app screen does not appear. This choice is permanent.
+3. **OAuth client.** In **Google Auth platform › Clients** › **Create Client**, select **Desktop app**.
+   **Download the JSON right away.** You can download the secret only when you create it. To get a new secret later,
+   use **Add Secret**. Save the JSON as `client_secret.json` in the repository root. Git ignores this file.
+4. **First authorization.** Run `uv run fpv-uploader auth`. In the browser, choose the channel's account
+   and continue past the **Google hasn't verified this app** screen for your own app. The tool saves the token in
+   `token.json`, which Git also ignores.
+5. **Playlist.** Run `uv run fpv-uploader playlists`, then copy the "Tiny Whoop Sessions" ID into
+   `playlist_id` in `config.yaml`. Set the playlist sort order to **Manual** in YouTube Studio.
+6. **Testing mode.** The app stays in **Testing**. The refresh token expires seven days after each authorization.
+   The tool detects the expiration, reopens the browser to authorize access again, and continues.
 
-## Dépannage
+## Troubleshooting
 
-- **Jeton expiré.** Si le renouvellement échoue au démarrage, l’outil ouvre automatiquement le navigateur pour réautoriser l’accès. En mode OAuth « Test », le jeton de renouvellement expire après 7 jours. Si l’erreur survient pendant un upload, relancez la commande. [Documentation OAuth de Google](https://developers.google.com/identity/protocols/oauth2#expiration)
-- **`manualSortRequired`.** Passez la playlist en tri **Manuel**, puis relancez le traitement avec le même fichier d’état.
-- **Morceau sans entrée ou licence incorrecte.** Lancez `uv run fpv-uploader tracks sync` pour ajouter les entrées manquantes. Pour une entrée existante, vérifiez la provenance du morceau et corrigez `tracks.yaml` si sa licence est bien `youtube-audio-library`.
-- **Quota YouTube.** Le quota par défaut est de 100 uploads par jour et par projet API. Attendez sa remise à zéro si vous l’avez atteint. [Quotas de l’API YouTube](https://developers.google.com/youtube/data/determine_quota_cost)
+- **Expired token.** If the refresh fails at startup, the tool automatically opens the browser to authorize access again. In OAuth **Testing** mode, the refresh token expires after seven days. If the error occurs during an upload, run the command again. [Google OAuth documentation](https://developers.google.com/identity/protocols/oauth2#expiration)
+- **`manualSortRequired`.** Set the playlist sort order to **Manual**, then run the command again with the same state file.
+- **Missing track entry or incorrect license.** Run `uv run fpv-uploader tracks sync` to add missing entries. For an existing entry, check where the track came from and correct `tracks.yaml` if the track has the `youtube-audio-library` license.
+- **YouTube quota.** The default quota is 100 uploads per day per API project. If you reach it, wait for the quota to reset. [YouTube API quotas](https://developers.google.com/youtube/data/determine_quota_cost)

@@ -1,4 +1,4 @@
-"""Données de vol prêtes à afficher, tirées des journaux blackbox d'un dossier de vol."""
+"""Display-ready flight data from the blackbox logs in a flight folder."""
 import hashlib
 import math
 from collections.abc import Callable
@@ -15,18 +15,18 @@ REQUIRED_FIELDS = ("time", "gyroADC[0]", "gyroADC[1]", "gyroADC[2]")
 
 @dataclass
 class Flight:
-    """Un journal converti en grandeurs physiques. Toutes les séries sont indexées comme `t`."""
+    """One log converted to physical quantities. All series use the same indexing as t."""
 
-    t: np.ndarray                     # temps du contrôleur de vol (s)
-    gyro: np.ndarray                  # (n, 3) °/s : roulis, tangage, lacet
-    sticks: np.ndarray | None         # (n, 4) : lacet, gaz (0..1), roulis, tangage (mode 2), -1..1
-    quat: np.ndarray | None           # (n, 3) x, y, z du quaternion (corps -> Terre)
-    motor: np.ndarray | None          # (n, 4) sortie moteur 0..1, ordre Betaflight
-    rpm: np.ndarray | None            # (n, 4) tr/min
-    rate: np.ndarray                  # (n,) vitesse de rotation affichée (°/s)
+    t: np.ndarray                     # drone clock (s)
+    gyro: np.ndarray                  # (n, 3) roll, pitch, and yaw (°/s)
+    sticks: np.ndarray | None         # (n, 4) yaw, throttle (0..1), roll, pitch (mode 2), -1..1
+    quat: np.ndarray | None           # (n, 3) quaternion x, y, z (body to Earth)
+    motor: np.ndarray | None          # (n, 4) motor output (0..1), in Betaflight order
+    rpm: np.ndarray | None            # (n, 4) revolutions per minute
+    rate: np.ndarray                  # (n,) displayed rotation rate (°/s)
     gforce: np.ndarray | None         # (n,) g
-    amps: np.ndarray | None           # (n,) A, lissé
-    volts: np.ndarray | None          # (n,) V, lissé
+    amps: np.ndarray | None           # (n,) current (A), smoothed
+    volts: np.ndarray | None          # (n,) voltage (V), smoothed
     dbm: np.ndarray | None            # (n,) dBm
 
     @property
@@ -43,7 +43,7 @@ class Flight:
 
 
 def _bezier(x: float, p0x: float, p1x: float, p2x: float, p0y: float, p1y: float, p2y: float) -> float:
-    """Courbe de Bézier quadratique des gaz, comme rc.c (Betaflight 2026.6)."""
+    """Quadratic Bézier throttle curve, as in rc.c (Betaflight 2026.6)."""
     a = p0x - 2 * p1x + p2x
     b = 2 * p1x - 2 * p0x
     c = p0x - x
@@ -62,7 +62,7 @@ def _bezier(x: float, p0x: float, p1x: float, p2x: float, p0y: float, p1y: float
 
 
 def throttle_lookup(headers: dict[str, str]) -> tuple[np.ndarray, np.ndarray] | None:
-    """Table (rcCommand[3] -> position du stick 0..1) de la courbe de gaz du firmware, ou None si inconnue."""
+    """Map rcCommand[3] to stick position (0..1) using the firmware throttle curve, or return None if unknown."""
     try:
         mid = int(headers["thr_mid"]) / 100
         expo = int(headers["thr_expo"]) / 100
@@ -83,7 +83,7 @@ def throttle_lookup(headers: dict[str, str]) -> tuple[np.ndarray, np.ndarray] | 
 
 
 def ema(x: np.ndarray, t: np.ndarray, tau: float) -> np.ndarray:
-    """Passe-bas exponentiel à pas variable."""
+    """Exponential low-pass filter with a variable time step."""
     if not len(x):
         return np.empty(0)
     gains = (1 - np.exp(-np.diff(t) / tau)).tolist()
@@ -106,7 +106,7 @@ def _header_int(headers: dict[str, str], key: str, index: int = 0) -> int | None
 def to_flight(log: FlightLog) -> Flight:
     for name in REQUIRED_FIELDS:
         if not log.has(name):
-            raise BlackboxError(f"Champ blackbox indispensable absent : {name}.")
+            raise BlackboxError(f"Required blackbox field {name} is missing.")
     h = log.headers
     col = lambda name: log.column(name).astype(float)  # noqa: E731
     has = lambda *names: all(log.has(n) for n in names)  # noqa: E731
@@ -120,7 +120,7 @@ def to_flight(log: FlightLog) -> Flight:
         rc3 = col("rcCommand[3]")
         thr = np.interp(rc3, *lut) if lut is not None else np.clip((rc3 - 1000) / 1000, 0, 1)
         sticks = np.stack([
-            np.clip(-col("rcCommand[2]") / 500, -1, 1),   # lacet (signe inversé par le firmware)
+            np.clip(-col("rcCommand[2]") / 500, -1, 1),   # yaw (the firmware reverses the sign)
             thr,
             np.clip(col("rcCommand[0]") / 500, -1, 1),
             np.clip(col("rcCommand[1]") / 500, -1, 1),
@@ -139,7 +139,7 @@ def to_flight(log: FlightLog) -> Flight:
     if has(*(f"eRPM[{k}]" for k in range(4))) and poles:
         rpm = np.stack([col(f"eRPM[{k}]") for k in range(4)], 1) * 100 / (poles / 2)
 
-    # vitesse de rotation : max des trois axes, moyenné sur les 50 dernières trames (~60 ms)
+    # Rotation rate is the maximum across the three axes, averaged over the last 50 frames (~60 ms)
     peak_axis = np.abs(gyro).max(1)
     csum = np.concatenate([[0.0], np.cumsum(peak_axis)])
     idx = np.arange(len(peak_axis))
@@ -153,7 +153,7 @@ def to_flight(log: FlightLog) -> Flight:
 
     amps = ema(col("amperageLatest") / 100, t, 0.15) if has("amperageLatest") else None
     volts = ema(col("vbatLatest") / 100, t, 0.15) if has("vbatLatest") else None
-    # RSSI CRSF : rssi = scaleRange(dBm, -130, 0, 0, 1023)
+    # CRSF RSSI uses rssi = scaleRange(dBm, -130, 0, 0, 1023)
     dbm = col("rssi") * 130 / 1023 - 130 if has("rssi") else None
 
     return Flight(t=t, gyro=gyro, sticks=sticks, quat=quat, motor=motor, rpm=rpm, rate=rate, gforce=gforce,
@@ -168,13 +168,13 @@ def _log_key(log: FlightLog) -> str:
 
 
 def load_flights(paths: list[Path], out: Callable[[str], None] = print) -> list[Flight]:
-    """Décode les fichiers blackbox d'un dossier de vol, élimine les doublons et vérifie la cohérence."""
+    """Decode blackbox files in a flight folder, remove duplicates, and check consistency."""
     unique: dict[str, FlightLog] = {}
     for path in paths:
         try:
             logs = decode_file(path)
         except BlackboxError as exc:
-            raise FpvError(f"{path.name} : {exc}") from exc
+            raise FpvError(f"{path.name}: {exc}") from exc
         dupes = 0
         for log in logs:
             key = _log_key(log)
@@ -183,21 +183,21 @@ def load_flights(paths: list[Path], out: Callable[[str], None] = print) -> list[
                 continue
             unique[key] = log
         corrupt = sum(log.corrupt_frames for log in logs)
-        note = f", {dupes} déjà vu(s)" if dupes else ""
-        note += f", {corrupt} trame(s) corrompue(s) ignorée(s)" if corrupt else ""
-        out(f"    {path.name} : {len(logs)} journal(aux){note}")
+        note = f", {dupes} duplicate log(s) skipped" if dupes else ""
+        note += f", {corrupt} corrupt frame(s) skipped" if corrupt else ""
+        out(f"    {path.name}: {len(logs)} log(s){note}")
 
     if not unique:
-        raise FpvError("Aucun journal blackbox exploitable (les fichiers ne contiennent aucune donnée de vol).")
+        raise FpvError("No usable blackbox logs. The files contain no flight data.")
     logs = sorted(unique.values(), key=lambda log: int(log.main[0, 1]))
     devices = {log.headers.get("DeviceUID") for log in logs}
     if len(devices) > 1:
-        raise FpvError("Les journaux blackbox viennent de plusieurs contrôleurs de vol.")
+        raise FpvError("The blackbox logs come from multiple drones.")
     for a, b in zip(logs, logs[1:]):
         if int(b.main[0, 1]) <= int(a.main[-1, 1]):
             raise FpvError(
-                "Les journaux blackbox viennent de plusieurs mises sous tension du drone (leurs horloges se "
-                "chevauchent). Un dossier ne doit contenir que les journaux du vol filmé : effacez la flash "
-                "blackbox avant chaque session."
+                "The blackbox logs span multiple power cycles (their clocks "
+                "overlap). Keep only logs from the recorded flight in its flight folder. Erase the "
+                "blackbox flash before each session."
             )
     return [to_flight(log) for log in logs]

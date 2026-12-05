@@ -97,7 +97,7 @@ def test_ffmpeg_failure_removes_partial_output(
     cfg.output_dir.mkdir()
     (cfg.output_dir / f"{sample_video.stem}.mov.part").touch()
 
-    with pytest.raises(RenderError, match=r"(?s)ffmpeg a échoué.*missing\.mp3"):
+    with pytest.raises(RenderError, match=r"(?s)ffmpeg failed.*missing\.mp3"):
         render_video(ffmpeg, ffprobe, sample_video, [missing_track], cfg)
 
     assert not list(cfg.output_dir.iterdir())
@@ -109,7 +109,7 @@ def test_failed_output_check_removes_movie(
     ffmpeg, ffprobe = ffmpeg_binaries
     _, tracks = sample_tracks
 
-    with pytest.raises(RenderError, match="Durée audio"):
+    with pytest.raises(RenderError, match="Audio duration"):
         render_video(ffmpeg, ffprobe, sample_video, tracks[:1], cfg)
 
     assert not list(cfg.output_dir.iterdir())

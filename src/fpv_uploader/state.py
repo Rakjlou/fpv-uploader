@@ -33,28 +33,28 @@ def load_state(path: Path, start_index: int) -> tuple[State, bool]:
     except FileNotFoundError:
         return State(next_index=start_index, audio_cursor=0), False
     except (OSError, UnicodeError) as exc:
-        raise FpvError(f"Impossible de lire le fichier d'état {path} : {exc}") from exc
+        raise FpvError(f"Cannot read state file {path}: {exc}") from exc
 
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError) as exc:
-        raise FpvError(f"JSON invalide dans le fichier d'état {path} : {exc}") from exc
+        raise FpvError(f"Invalid JSON in state file {path}: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise FpvError(f"Le fichier d'état {path} doit contenir un objet JSON.")
+        raise FpvError(f"State file {path} must contain a JSON object.")
     version = data.get("version")
     if type(version) is not int or version != 1:
-        raise FpvError(f"Version d'état inconnue dans {path} : {version!r}.")
+        raise FpvError(f"Unknown state file version in {path}: {version!r}.")
 
     next_index = data.get("next_index")
     audio_cursor = data.get("audio_cursor")
     records = data.get("videos")
     if type(next_index) is not int or type(audio_cursor) is not int or not isinstance(records, dict):
-        raise FpvError(f"Champs next_index, audio_cursor ou videos invalides dans le fichier d'état {path}.")
+        raise FpvError(f"Invalid next_index, audio_cursor, or videos fields in state file {path}.")
 
     videos: dict[str, VideoRecord] = {}
     for sha256, entry in records.items():
-        message = f"Enregistrement vidéo {sha256!r} invalide dans le fichier d'état {path}."
+        message = f"Invalid video record {sha256!r} in state file {path}."
         try:
             record = VideoRecord(**entry)
         except TypeError as exc:

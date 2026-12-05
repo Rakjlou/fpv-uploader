@@ -28,19 +28,19 @@ def test_discover_files_and_flight_folders(tmp_path: Path) -> None:
     cfg = make_cfg(tmp_path)
     touch(cfg.videos_dir / "PICT2.AVI")
     touch(cfg.videos_dir / "notes.txt")
-    touch(cfg.videos_dir / "vol_b" / "PICT0001.AVI")
-    touch(cfg.videos_dir / "vol_b" / "btfl_001.bbl")
-    touch(cfg.videos_dir / "vol_b" / "padding.txt")
-    touch(cfg.videos_dir / "vol_a" / "PICT0001.AVI")
-    touch(cfg.videos_dir / "vol_a" / "PICT0002.AVI")
-    (cfg.videos_dir / "vide").mkdir()
+    touch(cfg.videos_dir / "flight_b" / "PICT0001.AVI")
+    touch(cfg.videos_dir / "flight_b" / "btfl_001.bbl")
+    touch(cfg.videos_dir / "flight_b" / "padding.txt")
+    touch(cfg.videos_dir / "flight_a" / "PICT0001.AVI")
+    touch(cfg.videos_dir / "flight_a" / "PICT0002.AVI")
+    (cfg.videos_dir / "empty").mkdir()
 
     sources, notes = discover(cfg)
     assert [(s.relative, len(s.logs)) for s in sources] == [
-        ("PICT2.AVI", 0), ("vol_a/PICT0001.AVI", 0), ("vol_a/PICT0002.AVI", 0), ("vol_b/PICT0001.AVI", 1)]
-    assert [s.output_name for s in sources] == ["PICT2", "vol_a_PICT0001", "vol_a_PICT0002", "vol_b_PICT0001"]
-    assert notes == ["vide : aucun fichier vidéo, dossier ignoré"]
-    assert output_name("vol_b/PICT0001.AVI") == "vol_b_PICT0001"
+        ("flight_a/PICT0001.AVI", 0), ("flight_a/PICT0002.AVI", 0), ("flight_b/PICT0001.AVI", 1), ("PICT2.AVI", 0)]
+    assert [s.output_name for s in sources] == ["flight_a_PICT0001", "flight_a_PICT0002", "flight_b_PICT0001", "PICT2"]
+    assert notes == ["empty: skipped folder with no video files"]
+    assert output_name("flight_b/PICT0001.AVI") == "flight_b_PICT0001"
 
 
 @pytest.mark.parametrize("videos", [0, 2])
@@ -48,24 +48,24 @@ def test_discover_rejects_inconsistent_flight_folder(tmp_path: Path, videos: int
     cfg = make_cfg(tmp_path)
     touch(cfg.videos_dir / "PICT1.AVI")
     for k in range(videos):
-        touch(cfg.videos_dir / "vol" / f"PICT000{k}.AVI")
-    touch(cfg.videos_dir / "vol" / "btfl_001.bbl")
-    with pytest.raises(FpvError, match="rien n'a été traité"):
+        touch(cfg.videos_dir / "flight" / f"PICT000{k}.AVI")
+    touch(cfg.videos_dir / "flight" / "btfl_001.bbl")
+    with pytest.raises(FpvError, match="Nothing was processed"):
         discover(cfg)
 
 
 def test_description_places_chapters() -> None:
     cfg = Config()
-    description = render_description(cfg, 25, [], "0:00 Intro\n0:12 Vol 1")
-    assert description.endswith("\n\nChapters:\n0:00 Intro\n0:12 Vol 1\n")
+    description = render_description(cfg, 25, [], "0:00 Intro\n0:12 Flight 1")
+    assert description.endswith("\n\nChapters:\n0:00 Intro\n0:12 Flight 1\n")
     cfg.description_template = "{chapters}\n---\n{tracklist}"
     assert render_description(cfg, 25, [], "0:00 Intro").startswith("Chapters:\n0:00 Intro\n---")
     assert render_description(cfg, 25, []) == "\n---\n"
 
 
-# ------------------------------------------------------------------------------------------- MSP et import
+# ------------------------------------------------------------------------------------------- MSP and import
 class FakeSerial:
-    """Contrôleur Betaflight simulé : répond aux trames MSP v2 qu'on lui écrit."""
+    """Simulate a Betaflight controller that replies to MSP v2 frames."""
 
     def __init__(self, flash: bytes):
         self.flash = bytearray(flash)
@@ -97,7 +97,7 @@ class FakeSerial:
         elif cmd == 72:
             self.flash.clear()
             self.erased = True
-            return  # pas de réponse pendant l'effacement
+            return  # no response during erase
         else:
             raise AssertionError(cmd)
         header = struct.pack("<BHH", 0, cmd, len(reply))
@@ -145,11 +145,12 @@ def test_import_copies_verifies_then_wipes(import_setup) -> None:
     cfg, card, video, msp, log = import_setup
     messages: list[str] = []
     folder = importer.run_import(cfg, card=card, out=messages.append)
+    assert folder.name.startswith("flight_")
     assert (folder / "PICT0001.AVI").read_bytes() == b"video" * 1000
     assert (folder / "blackbox.bbl").read_bytes() == log
     assert not video.exists()
     assert msp.serial.erased
-    assert messages[-1] == f"Import terminé : {folder}"
+    assert messages[-1] == f"Import complete: {folder}"
 
 
 def test_import_keep_leaves_sources(import_setup) -> None:
@@ -162,7 +163,7 @@ def test_import_keep_leaves_sources(import_setup) -> None:
 def test_import_refuses_several_videos(import_setup) -> None:
     cfg, card, video, msp, _ = import_setup
     touch(video.with_name("PICT0002.AVI"))
-    with pytest.raises(FpvError, match="plusieurs vidéos"):
+    with pytest.raises(FpvError, match="multiple videos"):
         importer.run_import(cfg, card=card, out=lambda _: None)
     assert video.exists() and not msp.serial.erased
     assert list(cfg.videos_dir.iterdir()) == []
@@ -171,20 +172,20 @@ def test_import_refuses_several_videos(import_setup) -> None:
 def test_import_keeps_everything_when_copy_check_fails(import_setup, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg, card, video, msp, _ = import_setup
     monkeypatch.setattr(importer, "file_sha256", lambda path: "bad")
-    with pytest.raises(FpvError, match="ne correspond pas"):
+    with pytest.raises(FpvError, match="does not match"):
         importer.run_import(cfg, card=card, out=lambda _: None)
     assert video.exists() and not msp.serial.erased
 
 
 def test_import_failure_removes_incomplete_folder(import_setup, monkeypatch: pytest.MonkeyPatch) -> None:
-    # une copie interrompue ne doit pas laisser un dossier « journaux sans vidéo » qui bloquerait l'upload
+    # An interrupted copy must leave no folder with logs and no video, since it would block the upload
     cfg, card, video, msp, _ = import_setup
 
     def broken_copy(source, destination, progress):
-        raise FpvError("lecture de la carte SD impossible")
+        raise FpvError("Cannot read the SD card")
 
     monkeypatch.setattr(importer, "_copy_verified", broken_copy)
-    with pytest.raises(FpvError, match="carte SD impossible"):
+    with pytest.raises(FpvError, match="Cannot read the SD card"):
         importer.run_import(cfg, card=card, out=lambda _: None)
     assert list(cfg.videos_dir.iterdir()) == []
     assert video.exists() and not msp.serial.erased
@@ -193,7 +194,7 @@ def test_import_failure_removes_incomplete_folder(import_setup, monkeypatch: pyt
 def test_import_without_video_keeps_nothing(import_setup) -> None:
     cfg, card, video, msp, _ = import_setup
     video.unlink()
-    with pytest.raises(FpvError, match="Aucune vidéo"):
+    with pytest.raises(FpvError, match="No video on the SD card"):
         importer.run_import(cfg, card=card, out=lambda _: None)
     assert list(cfg.videos_dir.iterdir()) == []
     assert not msp.serial.erased

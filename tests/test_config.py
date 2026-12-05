@@ -20,21 +20,21 @@ def test_load_example(tmp_path: Path) -> None:
     assert cfg.playlist_id is None
     assert render_title(cfg, cfg.start_index) == "Air75II - Flight #25"
     tracks = [
-        SimpleNamespace(title="Premier", artist="Artiste A"),
-        SimpleNamespace(title="Deuxième", artist="Artiste B"),
+        SimpleNamespace(title="First", artist="Artist A"),
+        SimpleNamespace(title="Second", artist="Artist B"),
     ]
-    assert render_description(cfg, 25, tracks) == "Music:\n- Premier — Artiste A\n- Deuxième — Artiste B\n"
+    assert render_description(cfg, 25, tracks) == "Music:\n- First — Artist A\n- Second — Artist B\n"
 
 
 def test_missing_config(tmp_path: Path) -> None:
-    with pytest.raises(ConfigError, match=r"Copiez config\.example\.yaml en config\.yaml"):
+    with pytest.raises(ConfigError, match=r"Copy config\.example\.yaml to config\.yaml"):
         load_config(tmp_path / "config.yaml")
 
 
 def test_unknown_config_key(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("unknown_key: value", encoding="utf-8")
-    with pytest.raises(ConfigError, match=r"inconnue.*unknown_key"):
+    with pytest.raises(ConfigError, match=r"Unknown configuration key.*unknown_key"):
         load_config(path)
 
 
@@ -92,26 +92,26 @@ def test_invalid_config_values(tmp_path: Path, key: str, value: str) -> None:
 def test_unknown_template_key(tmp_path: Path, key: str, template: str) -> None:
     path = tmp_path / "config.yaml"
     path.write_text(f'{key}: "{template}"', encoding="utf-8")
-    with pytest.raises(ConfigError, match=rf"inconnue.*{key}"):
+    with pytest.raises(ConfigError, match=rf"Unknown template key.*{key}"):
         load_config(path)
 
 
 def test_title_character_limit() -> None:
-    assert render_title(Config(title_template="é" * 100), 1) == "é" * 100
-    with pytest.raises(ConfigError, match="100 caractères"):
-        render_title(Config(title_template="é" * 101), 1)
+    assert render_title(Config(title_template="©" * 100), 1) == "©" * 100
+    with pytest.raises(ConfigError, match="100 characters"):
+        render_title(Config(title_template="©" * 101), 1)
 
 
 def test_description_utf8_byte_limit() -> None:
-    assert render_description(Config(description_template="é" * 2500), 1, []) == "é" * 2500
-    with pytest.raises(ConfigError, match="5000 octets"):
-        render_description(Config(description_template="é" * 2501), 1, [])
+    assert render_description(Config(description_template="©" * 2500), 1, []) == "©" * 2500
+    with pytest.raises(ConfigError, match="5000 UTF-8 bytes"):
+        render_description(Config(description_template="©" * 2501), 1, [])
 
 
 @pytest.mark.parametrize("character", ["<", ">"])
 def test_angle_brackets_are_forbidden_in_rendered_metadata(character: str) -> None:
-    with pytest.raises(ConfigError, match="caractère interdit"):
-        render_title(Config(title_template=f"Vol {character}{{n}}"), 1)
+    with pytest.raises(ConfigError, match="disallowed character"):
+        render_title(Config(title_template=f"Flight {character}{{n}}"), 1)
 
-    with pytest.raises(ConfigError, match="caractère interdit"):
-        render_description(Config(), 1, [SimpleNamespace(title=character, artist="Artiste")])
+    with pytest.raises(ConfigError, match="disallowed character"):
+        render_description(Config(), 1, [SimpleNamespace(title=character, artist="Artist")])

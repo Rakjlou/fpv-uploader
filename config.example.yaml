@@ -1,28 +1,28 @@
 videos_dir: videos
-video_extensions: [".avi"]       # comparaison insensible à la casse
+video_extensions: [".avi"]       # case-insensitive matching
 tracks_dir: tracks
 tracks_file: tracks.yaml
-output_dir: output               # fichiers montés
-done_dir: done                   # sources traitées
-state_file: state.json           # surchargé par --state
+output_dir: output               # rendered files
+done_dir: done                   # processed sources
+state_file: state.json           # overridden by --state
 
-start_index: 25                  # lu UNIQUEMENT si le fichier d'état n'existe pas
+start_index: 25                  # used only when the state file is missing
 title_template: "Air75II - Flight #{n}"
 description_template: |
   Music:
   {tracklist}
 tracklist_line: "- {title} — {artist}"
-chapters_heading: "Chapters:"      # chapitres YouTube des dossiers de vol ({chapters} ou fin de description)
+chapters_heading: "Chapters:"      # YouTube chapters for flight folders (at {chapters} or the end of the description)
 chapter_intro: Intro
 chapter_template: "Flight {k}"
 
 audio_mode: random               # random | loop
-crossfade_seconds: 5             # fondu enchaîné entre deux morceaux (0 = concat simple)
+crossfade_seconds: 5             # crossfade between tracks (0 joins them directly)
 fade_out_seconds: 3
 audio_bitrate: 192k
 aspect: "4:3"
 
-playlist_id: null                # renseigné en phase 4
+playlist_id: null                # required to publish; see `fpv-uploader playlists`
 category_id: "22"
 notify_subscribers: true
 made_for_kids: false
@@ -30,5 +30,5 @@ made_for_kids: false
 client_secret_file: client_secret.json
 token_file: token.json
 
-ffmpeg_path: null                # utilisé seulement si ffmpeg n'est pas dans le PATH
+ffmpeg_path: null                # used only if ffmpeg is missing from PATH
 ffprobe_path: null

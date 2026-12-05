@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It was developed on Windows and is being ported to macOS. The README (in French) is the user documentation.
+`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It was developed on Windows and is being ported to macOS. The README is the user documentation.
 
 ## Commands
 
@@ -55,7 +55,7 @@ For each source, the pipeline does this:
 
 **`import` (`importer.py` + `msp.py`)**:
 1. Finds the flight controller over USB serial (MSP v2, VID 0483/PID 5740) and the DVR SD card (`DCIM/…/PICTxxxx.AVI`). `_removable_roots()` is Windows-only for now; `--sd` overrides it.
-2. Creates `videos/vol_<timestamp>/`.
+2. Creates `videos/flight_<timestamp>/`.
 3. Downloads the blackbox flash and copies the video, checking each copy against its SHA-256.
 4. Only then deletes the video from the card and erases the flash, unless `--keep` is given.
 5. If anything fails before the wipe, it removes the incomplete folder so it cannot block the next `run`.
@@ -79,7 +79,7 @@ The brief states the exact scope, the files to touch, what not to touch, "run `u
 **Principles, in priority order:**
 - **DRY:** one source of truth for each rule. Before adding a helper, look for an existing one in `media.py`, `config.py`, `console.py` or another module.
 - **KISS:** the smallest design that works. No plugins, no abstractions "for later", no new dependency unless it pays for itself.
-- **Literate programming:** the code explains *why*. Each module opens with a docstring that tells its approach, as `sync.py` does. Thresholds are named constants with their unit and meaning. Comments are in French.
+- **Literate programming:** the code explains *why*. Each module opens with a docstring that tells its approach, as `sync.py` does. Thresholds are named constants with their unit and meaning.
 
 **`/simplify` is mandatory before committing** after any session that changed a substantial amount of code. It is not needed for doc-only changes or small tweaks. `/simplify` applies its fixes on its own. Claude reviews those fixes like any Codex diff.
 
@@ -99,7 +99,7 @@ The weaknesses and the 6.1 strength above come from user anecdotes, not controll
 
 ## Conventions
 
-- Code comments, logs and console messages are in **French**. Everything that appears on YouTube (titles, description texts, chapter names) is in **English**.
+- **Everything in the program is in English, with no exception:** code, identifiers, comments, docstrings, console output, error messages, CLI help, tests, README, config comments, launchers and YouTube texts. The conversation with the owner can happen in another language; whatever is written into the repo is English.
 - Tests generate their media with ffmpeg `lavfi` in `tmp_path` (see `tests/conftest.py`). The video has the same shape as the DVR output (720×576 MJPEG + ADPCM AVI), and the tracks are sine-wave MP3s.
 - Never commit `config.yaml`, `state.json`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, or any flight data (videos, `.bbl` logs).
 

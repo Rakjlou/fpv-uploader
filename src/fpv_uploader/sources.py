@@ -1,4 +1,4 @@
-"""Inventaire du dossier des vidéos : vidéos seules, ou dossiers de vol (une vidéo et ses journaux blackbox)."""
+"""Find standalone videos and flight folders (one video and its blackbox logs) in the videos directory."""
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,7 +17,7 @@ class Source:
 
     @property
     def relative(self) -> str:
-        """Chemin enregistré dans l'état : « vidéo » ou « dossier/vidéo »."""
+        """Path stored in the state file, as either 'video' or 'folder/video'."""
         return self.video.name if self.folder is None else f"{self.folder.name}/{self.video.name}"
 
     @property
@@ -26,18 +26,18 @@ class Source:
 
 
 def output_name(relative: str) -> str:
-    """Nom du montage dans output/, unique même si chaque dossier contient un PICT0001.AVI."""
+    """Name of the rendered video in output/, unique even if each folder contains PICT0001.AVI."""
     path = Path(relative)
     return path.stem if path.parent == Path(".") else f"{path.parent.name}_{path.stem}"
 
 
 def discover(cfg: Config) -> tuple[list[Source], list[str]]:
-    """Liste les sources à traiter. Lève une erreur, avant tout traitement, si un dossier est incohérent."""
+    """List the sources to process. Raise an error before any processing if a folder is invalid."""
     extensions = {extension.casefold() for extension in cfg.video_extensions}
     try:
         entries = sorted(cfg.videos_dir.iterdir(), key=lambda path: natural_key(path.name))
     except OSError as exc:
-        raise FpvError(f"Impossible de lire le dossier des vidéos {cfg.videos_dir} : {exc}") from exc
+        raise FpvError(f"Cannot read videos folder {cfg.videos_dir}: {exc}") from exc
 
     sources: list[Source] = []
     notes: list[str] = []
@@ -52,24 +52,24 @@ def discover(cfg: Config) -> tuple[list[Source], list[str]]:
         try:
             children = sorted(entry.iterdir(), key=lambda path: natural_key(path.name))
         except OSError as exc:
-            raise FpvError(f"Impossible de lire le dossier {entry} : {exc}") from exc
+            raise FpvError(f"Cannot read folder {entry}: {exc}") from exc
         videos = [p for p in children if p.is_file() and p.suffix.casefold() in extensions]
         logs = [p for p in children if p.is_file() and p.suffix.casefold() in BLACKBOX_EXTENSIONS]
         if any(p.is_dir() for p in children):
-            notes.append(f"{entry.name} : sous-dossiers ignorés")
+            notes.append(f"{entry.name}: skipped subfolders")
         if logs and len(videos) == 1:
             sources.append(Source(videos[0], entry, logs))
         elif logs and not videos:
-            errors.append(f"{entry.name} contient des journaux blackbox mais aucune vidéo.")
+            errors.append(f"{entry.name} contains blackbox logs but no video.")
         elif logs:
             errors.append(
-                f"{entry.name} contient {len(videos)} vidéos et des journaux blackbox : "
-                "un dossier de vol ne doit contenir qu'une seule vidéo."
+                f"{entry.name} contains {len(videos)} video(s) and blackbox logs. "
+                "A flight folder must contain exactly one video."
             )
         elif videos:
             sources.extend(Source(video, entry) for video in videos)
         else:
-            notes.append(f"{entry.name} : aucun fichier vidéo, dossier ignoré")
+            notes.append(f"{entry.name}: skipped folder with no video files")
     if errors:
-        raise FpvError("Dossier des vidéos invalide, rien n'a été traité :\n" + "\n".join(f"  - {e}" for e in errors))
+        raise FpvError("Invalid videos folder. Nothing was processed.\n" + "\n".join(f"  - {e}" for e in errors))
     return sources, notes

@@ -1,4 +1,4 @@
-# Généré depuis tracks/ (aucun tag ID3 présent : titre/artiste déduits du nom de fichier « Titre - Artiste.mp3 »)
+# Generated from tracks/. With no ID3 tags, the title and artist come from the filename "Title - Artist.mp3".
 tracks:
   - file: "Akatsuki Rising - The Mini Vandals.mp3"
     title: "Akatsuki Rising"

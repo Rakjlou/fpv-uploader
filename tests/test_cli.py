@@ -44,7 +44,7 @@ def test_run_dry_run_validates_tracks(
     monkeypatch.setattr("fpv_uploader.pipeline.resolve_binaries", lambda cfg: (Path("ffmpeg"), Path("ffprobe")))
 
     assert main(["run", "--dry-run", "--config", str(config)]) == 1
-    assert "Aucun morceau utilisable" in capsys.readouterr().err
+    assert "No usable tracks" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("debug", [False, True])
@@ -57,5 +57,5 @@ def test_config_error_uses_stderr_and_debug_controls_traceback(
     assert main(argv) == 1
     output = capsys.readouterr()
     assert output.out == ""
-    assert "Copiez config.example.yaml en config.yaml." in output.err
+    assert "Copy config.example.yaml to config.yaml." in output.err
     assert ("Traceback" in output.err) is debug

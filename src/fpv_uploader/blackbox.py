@@ -1,8 +1,8 @@
-"""Décodeur des journaux blackbox de Betaflight (format « Blackbox flight data recorder », data version 2).
+"""Decoder for Betaflight blackbox logs ("Blackbox flight data recorder" format, data version 2).
 
-Le décodage suit le décodeur de référence betaflight/blackbox-tools (parser.c, decoders.c) et l'écriture
-du firmware (blackbox.c) : trames I, P, S et E, prédicteurs et encodages utilisés par Betaflight.
-Les trames G et H (GPS) ne sont pas prises en charge : un journal qui en contient est refusé.
+Decoding follows the betaflight/blackbox-tools reference decoder (parser.c, decoders.c) and the
+firmware writer (blackbox.c), covering the I, P, S, and E frames, predictors, and encodings Betaflight uses.
+The decoder rejects logs containing G or H (GPS) frames.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,10 +16,10 @@ MAX_FRAME_LENGTH = 256
 MAX_TIME_JUMP_US = 10 * 1_000_000
 MAX_ITERATION_JUMP = 500 * 10
 
-# Prédicteurs (blackbox_fielddefs.h)
+# Predictors (blackbox_fielddefs.h)
 P_ZERO, P_PREVIOUS, P_STRAIGHT_LINE, P_AVERAGE_2, P_MINTHROTTLE, P_MOTOR_0, P_INC = 0, 1, 2, 3, 4, 5, 6
 P_1500, P_VBATREF, P_MINMOTOR = 8, 9, 11
-# Encodages
+# Encodings
 E_SIGNED_VB, E_UNSIGNED_VB, E_NEG_14BIT, E_TAG8_8SVB, E_TAG2_3S32, E_TAG8_4S16, E_NULL = 0, 1, 3, 6, 7, 8, 9
 
 SUPPORTED_PREDICTORS = frozenset({P_ZERO, P_PREVIOUS, P_STRAIGHT_LINE, P_AVERAGE_2, P_MINTHROTTLE, P_MOTOR_0, P_INC,
@@ -33,7 +33,7 @@ FRAME_MARKERS = frozenset(b"IPGHES")
 
 
 class BlackboxError(FpvError):
-    """Journal blackbox illisible ou non pris en charge."""
+    """Unreadable or unsupported blackbox log."""
 
 
 @dataclass
@@ -52,13 +52,13 @@ class Event:
 
 @dataclass
 class FlightLog:
-    """Un journal : de l'armement au désarmement."""
+    """One log, from arming to disarming."""
 
     headers: dict[str, str]
     main_names: list[str]
-    main: np.ndarray            # (n, champs I) int64, trames principales valides dans l'ordre
+    main: np.ndarray            # (n, I fields) int64, valid main frames in order
     slow_names: list[str]
-    slow: np.ndarray            # (n, champs S) int64, dernière trame S connue à chaque trame principale (-1 avant)
+    slow: np.ndarray            # (n, S fields) int64, latest S frame at each main frame (-1 before any S frame)
     events: list[Event]
     corrupt_frames: int
     ended_cleanly: bool
@@ -68,14 +68,14 @@ class FlightLog:
             return self.main[:, self.main_names.index(name)]
         if name in self.slow_names:
             return self.slow[:, self.slow_names.index(name)]
-        raise BlackboxError(f"Champ blackbox absent du journal : {name}.")
+        raise BlackboxError(f"Blackbox field {name} is missing from the log.")
 
     def has(self, name: str) -> bool:
         return name in self.main_names or name in self.slow_names
 
 
 def split_logs(data: bytes) -> list[bytes]:
-    """Découpe un fichier (ou une copie complète de la flash) en journaux, sur l'en-tête de chaque journal."""
+    """Split a file or a full flash dump into logs at their headers."""
     starts = []
     pos = data.find(LOG_MAGIC)
     while pos != -1:
@@ -112,7 +112,7 @@ class _Reader:
             if c < 128:
                 return result & 0xFFFFFFFF
             shift += 7
-        return 0  # entier trop long : même convention que le décodeur de référence
+        return 0  # oversized integer, following the reference decoder's convention
 
     def svb(self) -> int:
         u = self.uvb()
@@ -224,7 +224,7 @@ class _Decoder:
         while self.pos < len(buf) and buf[self.pos] == ord("H"):
             nl = buf.find(b"\n", self.pos)
             if nl == -1:
-                raise BlackboxError("En-tête blackbox tronqué.")
+                raise BlackboxError("Truncated blackbox header.")
             line = buf[self.pos + 2:nl].decode("latin-1")
             self.pos = nl + 1
             key, sep, value = line.partition(":")
@@ -235,7 +235,7 @@ class _Decoder:
             if len(parts) == 3 and parts[0] == "Field" and parts[1] in ("I", "P", "S", "G", "H"):
                 frame, attr = parts[1], parts[2]
                 if frame in ("G", "H"):
-                    raise BlackboxError("Journal blackbox avec GPS : non pris en charge.")
+                    raise BlackboxError("Blackbox logs containing GPS frames are unsupported.")
                 d = self.defs[frame]
                 if attr == "name":
                     d.names = value.split(",")
@@ -247,27 +247,27 @@ class _Decoder:
                     d.encoding = _ints(value)
                 elif attr == "width":
                     if any(w != 4 for w in _ints(value)):
-                        raise BlackboxError("Largeur de champ blackbox non prise en charge.")
+                        raise BlackboxError("Unsupported blackbox field width.")
         if self.headers.get("Data version") != "2":
-            raise BlackboxError(f"Version de données blackbox non prise en charge : {self.headers.get('Data version')!r}.")
+            raise BlackboxError(f"Unsupported blackbox data version {self.headers.get('Data version')!r}.")
         i_def, p_def = self.defs["I"], self.defs["P"]
         n = len(i_def.names)
         if n == 0 or not (len(i_def.signed) == len(i_def.predictor) == len(i_def.encoding) == n):
-            raise BlackboxError("Définition des trames I incomplète.")
-        # Les trames P reprennent les noms et signes des trames I
+            raise BlackboxError("Incomplete I frame definition.")
+        # P frames use the field names and signedness of I frames
         p_def.names, p_def.signed = i_def.names, i_def.signed
         if not (len(p_def.predictor) == len(p_def.encoding) == n):
-            raise BlackboxError("Définition des trames P incomplète.")
+            raise BlackboxError("Incomplete P frame definition.")
         s_def = self.defs["S"]
         if s_def.names and not (len(s_def.signed) == len(s_def.predictor) == len(s_def.encoding) == len(s_def.names)):
-            raise BlackboxError("Définition des trames S incomplète.")
+            raise BlackboxError("Incomplete S frame definition.")
         if i_def.names[:2] != ["loopIteration", "time"]:
-            raise BlackboxError("Les deux premiers champs blackbox doivent être loopIteration et time.")
+            raise BlackboxError("The first two blackbox fields must be loopIteration and time.")
         for frame, d in self.defs.items():
             for enc in set(d.encoding) - SUPPORTED_ENCODINGS:
-                raise BlackboxError(f"Encodage blackbox {enc} non pris en charge (trames {frame}).")
+                raise BlackboxError(f"Unsupported blackbox encoding {enc} for {frame} frames.")
             for pred in set(d.predictor) - SUPPORTED_PREDICTORS:
-                raise BlackboxError(f"Prédicteur blackbox {pred} non pris en charge (trames {frame}).")
+                raise BlackboxError(f"Unsupported blackbox predictor {pred} for {frame} frames.")
 
         self.i_interval = max(1, int(self.headers.get("I interval", "32")))
         p_interval = self.headers.get("P interval", "1")
@@ -277,7 +277,7 @@ class _Decoder:
         else:
             self.p_num, self.p_den = 1, int(p_interval)
         if self.p_num < 1 or self.p_den < 1:
-            raise BlackboxError(f"P interval invalide : {p_interval!r}.")
+            raise BlackboxError(f"Invalid P interval {p_interval!r}.")
         self.motor0 = i_def.names.index("motor[0]") if "motor[0]" in i_def.names else -1
         self.vbatref = int(self.headers.get("vbatref", "0"))
         self.minmotor = int(self.headers["motorOutput"].split(",")[0]) if "motorOutput" in self.headers else 0
@@ -295,11 +295,11 @@ class _Decoder:
         if pred == P_STRAIGHT_LINE:
             return value + 2 * prev[i] - prev2[i] if prev is not None else value
         if pred == P_AVERAGE_2:
-            # division entière C : troncature vers zéro
+            # C integer division truncates toward zero
             return value + int((prev[i] + prev2[i]) / 2) if prev is not None else value
         if pred == P_MOTOR_0:
             if self.motor0 < 0:
-                raise BlackboxError("Prédiction sur motor[0] sans champ motor[0].")
+                raise BlackboxError("The motor[0] predictor requires a motor[0] field.")
             return value + cur[self.motor0]
         if pred == P_VBATREF:
             return value + self.vbatref
@@ -309,7 +309,7 @@ class _Decoder:
             return value + 1500
         if pred == P_MINTHROTTLE:
             return value + self.minthrottle
-        raise BlackboxError(f"Prédicteur blackbox {pred} non pris en charge.")
+        raise BlackboxError(f"Unsupported blackbox predictor {pred}.")
 
     def parse_fields(self, r: _Reader, d: FrameDef, prev, prev2, skipped: int) -> list[int]:
         n = len(d.names)
@@ -345,7 +345,7 @@ class _Decoder:
             else:  # E_NULL
                 value = 0
             value = self.predict(pred[i], i, value, cur, prev, prev2)
-            # champs de 32 bits (largeur par défaut) : même troncature que le décodeur de référence
+            # Truncate 32-bit fields (the default width) as the reference decoder does
             value = _sx(value & 0xFFFFFFFF, 32) if signed[i] else value & 0xFFFFFFFF
             cur[i] = value
             i += 1
@@ -415,7 +415,7 @@ class _Decoder:
                     if prev is not None:
                         frame = self.parse_fields(r, p_def, prev, prev2, skipped)
                     else:
-                        # flux désynchronisé : on lit la trame pour la sauter, sans pouvoir la reconstruire
+                        # The stream is out of sync. Read and skip the frame, since it cannot be reconstructed.
                         zeros = [0] * len(p_def.names)
                         self.parse_fields(r, p_def, zeros, zeros, skipped)
                         frame = None
@@ -424,19 +424,19 @@ class _Decoder:
                 elif ftype == "E":
                     frame = self.parse_event(r, rollover)
                 else:
-                    raise BlackboxError("Journal blackbox avec GPS : non pris en charge.")
+                    raise BlackboxError("Blackbox logs containing GPS frames are unsupported.")
                 truncated = False
             except _Truncated:
                 truncated = True
             size = r.pos - start
             nxt = buf[r.pos] if r.pos < end else None
             log_end = ftype == "E" and not truncated and frame is not None and frame.kind == EVENT_LOG_END
-            # après « End of log », la flash contient des octets effacés : le journal s'arrête là
+            # The log stops at "End of log", followed by erased bytes in flash
             complete = not truncated and size <= MAX_FRAME_LENGTH and (log_end or nxt is None or nxt in FRAME_MARKERS)
             if not complete:
                 valid = False
                 corrupt += 1
-                pos = start  # on recherche la trame suivante à partir de l'octet suivant
+                pos = start  # look for the next frame starting at the next byte
                 continue
             pos = r.pos
 
@@ -444,7 +444,7 @@ class _Decoder:
                 if frame is None:
                     continue
                 t = frame[1]
-                # repli du compteur de temps 32 bits
+                # 32-bit time counter wraparound
                 if last_time != -1 and (t & 0xFFFFFFFF) < (last_time & 0xFFFFFFFF) \
                         and ((t - last_time) & 0xFFFFFFFF) < MAX_TIME_JUMP_US:
                     rollover += 1 << 32
@@ -493,12 +493,12 @@ def decode_log(chunk: bytes) -> FlightLog:
 
 
 def decode_file(path: Path) -> list[FlightLog]:
-    """Décode tous les journaux d'un fichier .bbl. Les journaux sans aucune trame principale sont ignorés."""
+    """Decode all logs in a .bbl file. Skip logs with no main frames."""
     try:
         data = path.read_bytes()
     except OSError as exc:
-        raise BlackboxError(f"Impossible de lire {path} : {exc}") from exc
+        raise BlackboxError(f"Cannot read {path}: {exc}") from exc
     chunks = split_logs(data)
     if not chunks:
-        raise BlackboxError(f"{path.name} ne contient aucun journal blackbox.")
+        raise BlackboxError(f"{path.name} contains no blackbox logs.")
     return [log for log in map(decode_log, chunks) if len(log.main)]

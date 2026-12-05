@@ -14,7 +14,7 @@ def pick_random(
     tracks: list[Track], duration: float, crossfade: float, rng: random.Random
 ) -> list[Track]:
     if not tracks:
-        raise FpvError("Aucun morceau utilisable.")
+        raise FpvError("No usable tracks.")
 
     selected: list[Track] = []
     while useful_duration(selected, crossfade) < duration + 1:
@@ -22,7 +22,7 @@ def pick_random(
         if selected and len(tracks) > 1:
             candidates = [track for track in tracks if track.file != selected[-1].file]
             if not candidates:
-                raise FpvError("Aucun morceau différent du précédent dans le catalogue.")
+                raise FpvError("tracks.yaml has no track that differs from the previous one.")
         selected.append(rng.choice(candidates))
     return selected
 
@@ -31,7 +31,7 @@ def pick_loop(
     tracks: list[Track], duration: float, crossfade: float, cursor: int
 ) -> tuple[list[Track], int]:
     if not tracks:
-        raise FpvError("Aucun morceau utilisable.")
+        raise FpvError("No usable tracks.")
 
     cursor %= len(tracks)
     selected: list[Track] = []
@@ -53,4 +53,4 @@ def pick(
         return pick_random(tracks, duration, crossfade, rng), cursor
     if mode == "loop":
         return pick_loop(tracks, duration, crossfade, cursor)
-    raise FpvError(f"Mode audio inconnu : {mode!r}.")
+    raise FpvError(f"Unknown audio mode {mode!r}.")

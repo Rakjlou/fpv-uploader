@@ -10,7 +10,7 @@ from .errors import FpvError
 
 
 class ConfigError(FpvError):
-    """Erreur de configuration ou de gabarit."""
+    """Configuration or template error."""
 
 
 @dataclass
@@ -65,7 +65,7 @@ def _config_value(key: str, value: object, expected: object, directory: Path) ->
             try:
                 return (directory / value).resolve()
             except (OSError, ValueError) as exc:
-                raise ConfigError(f"Chemin invalide pour {key} : {exc}") from exc
+                raise ConfigError(f"Invalid path for {key}: {exc}") from exc
     elif expected == list[str]:
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return value
@@ -74,7 +74,7 @@ def _config_value(key: str, value: object, expected: object, directory: Path) ->
             return value
     elif type(value) is expected or (expected == str | None and isinstance(value, str)):
         return value
-    raise ConfigError(f"Type invalide pour {key} (attendu : {expected}).")
+    raise ConfigError(f"Invalid type for {key} (expected {expected}).")
 
 
 def _format_template(template: str, name: str, **values: str | int) -> str:
@@ -84,12 +84,12 @@ def _format_template(template: str, name: str, **values: str | int) -> str:
         while pending:
             for _, key, format_spec, _ in formatter.parse(pending.pop()):
                 if key is not None and key not in values:
-                    raise ConfigError(f"Clé de gabarit inconnue {key!r} dans {name}.")
+                    raise ConfigError(f"Unknown template key {key!r} in {name}.")
                 if format_spec and "{" in format_spec:
                     pending.append(format_spec)
         return template.format(**values)
     except (ValueError, OverflowError) as exc:
-        raise ConfigError(f"Gabarit invalide pour {name} : {exc}") from exc
+        raise ConfigError(f"Invalid template for {name}: {exc}") from exc
 
 
 def load_config(path: Path) -> Config:
@@ -97,20 +97,20 @@ def load_config(path: Path) -> Config:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ConfigError(
-            f"Configuration absente ({path}). Copiez config.example.yaml en config.yaml."
+            f"Configuration file missing ({path}). Copy config.example.yaml to config.yaml."
         ) from exc
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise ConfigError(f"Impossible de lire la configuration {path} : {exc}") from exc
+        raise ConfigError(f"Cannot read configuration file {path}: {exc}") from exc
 
     if data is None:
         data = {}
     if not isinstance(data, dict):
-        raise ConfigError(f"La configuration {path} doit être une table de clés et de valeurs.")
+        raise ConfigError(f"Configuration file {path} must contain a mapping of keys to values.")
 
     field_types = get_type_hints(Config)
     for key in data:
         if key not in field_types:
-            raise ConfigError(f"Clé de configuration inconnue : {key!r}.")
+            raise ConfigError(f"Unknown configuration key {key!r}.")
 
     cfg = Config()
     for key, expected in field_types.items():
@@ -118,13 +118,13 @@ def load_config(path: Path) -> Config:
         setattr(cfg, key, _config_value(key, value, expected, path.parent))
 
     if cfg.audio_mode not in ("random", "loop"):
-        raise ConfigError("audio_mode doit valoir random ou loop.")
+        raise ConfigError("audio_mode must be random or loop.")
     if not cfg.crossfade_seconds >= 0:
-        raise ConfigError("crossfade_seconds doit être supérieur ou égal à 0.")
+        raise ConfigError("crossfade_seconds must be at least 0.")
     if not cfg.fade_out_seconds >= 0:
-        raise ConfigError("fade_out_seconds doit être supérieur ou égal à 0.")
+        raise ConfigError("fade_out_seconds must be at least 0.")
     if cfg.start_index < 1:
-        raise ConfigError("start_index doit être supérieur ou égal à 1.")
+        raise ConfigError("start_index must be at least 1.")
 
     _format_template(cfg.title_template, "title_template", n=cfg.start_index)
     _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="", chapters="")
@@ -136,9 +136,9 @@ def load_config(path: Path) -> Config:
 def render_title(cfg: Config, n: int) -> str:
     title = _format_template(cfg.title_template, "title_template", n=n)
     if len(title) > 100:
-        raise ConfigError("Le titre YouTube dépasse 100 caractères.")
+        raise ConfigError("The YouTube title exceeds 100 characters.")
     if "<" in title or ">" in title:
-        raise ConfigError("Le titre YouTube contient un caractère interdit (< ou >).")
+        raise ConfigError("The YouTube title contains a disallowed character (< or >).")
     return title
 
 
@@ -147,7 +147,7 @@ def render_chapter_title(cfg: Config, k: int) -> str:
 
 
 def render_description(cfg: Config, n: int, tracks: Sequence[_Track], chapters: str = "") -> str:
-    """Description YouTube. Les chapitres vont à la place de {chapters}, ou à la fin si le gabarit ne l'utilise pas."""
+    """Build a YouTube description. Replace {chapters} with the chapters or append them if the placeholder is absent."""
     tracklist = "\n".join(
         _format_template(cfg.tracklist_line, "tracklist_line", title=track.title, artist=track.artist)
         for track in tracks
@@ -161,10 +161,10 @@ def render_description(cfg: Config, n: int, tracks: Sequence[_Track], chapters: 
     try:
         size = len(description.encode("utf-8"))
     except UnicodeEncodeError as exc:
-        raise ConfigError("La description YouTube doit pouvoir être encodée en UTF-8.") from exc
+        raise ConfigError("The YouTube description must be encodable as UTF-8.") from exc
 
     if size > 5000:
-        raise ConfigError("La description YouTube dépasse 5000 octets UTF-8.")
+        raise ConfigError("The YouTube description exceeds 5000 UTF-8 bytes.")
     if "<" in description or ">" in description:
-        raise ConfigError("La description YouTube contient un caractère interdit (< ou >).")
+        raise ConfigError("The YouTube description contains a disallowed character (< or >).")
     return description

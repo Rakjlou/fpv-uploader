@@ -72,13 +72,13 @@ class FakeService:
 
 
 def http_error(status: int, reason: str) -> HttpError:
-    content = {"error": {"message": "Erreur de test", "errors": [{"reason": reason}]}}
+    content = {"error": {"message": "Test error", "errors": [{"reason": reason}]}}
     return HttpError(httplib2.Response({"status": str(status)}), json.dumps(content).encode("utf-8"))
 
 
 @pytest.fixture
 def video(tmp_path: Path) -> Path:
-    path = tmp_path / "vidéo.mov"
+    path = tmp_path / "video ©.mov"
     path.write_bytes(b"media")
     return path
 
@@ -108,16 +108,16 @@ def test_upload_sends_metadata_and_resumable_media(video: Path, privacy: str, no
     cfg = Config(category_id="17", notify_subscribers=notify, made_for_kids=kids)
     progress: list[str] = []
 
-    assert client.upload(video, "Vol #25", "Musique", privacy, cfg, progress.append) == "video123"
+    assert client.upload(video, "Flight #25", "Music", privacy, cfg, progress.append) == "video123"
     assert request.calls == 2
-    assert progress == ["Upload YouTube : 50 %", "Upload YouTube : 100 %"]
+    assert progress == ["YouTube upload: 50%", "YouTube upload: 100%"]
     (upload,) = videos.calls
     media = upload.pop("media_body")
     assert upload == {
         "part": "snippet,status",
         "notifySubscribers": notify,
         "body": {
-            "snippet": {"title": "Vol #25", "description": "Musique", "categoryId": "17"},
+            "snippet": {"title": "Flight #25", "description": "Music", "categoryId": "17"},
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": kids},
         },
     }
@@ -141,7 +141,7 @@ def test_upload_retries_same_request(
     sleeps: list[float] = []
     client = YouTubeClient(FakeService(videos=videos), sleep=sleeps.append)
 
-    assert client.upload(video, "Vol", "Musique", "public", Config()) == "video123"
+    assert client.upload(video, "Flight", "Music", "public", Config()) == "video123"
     assert request.calls == 2
     assert len(videos.calls) == 1
     assert sleeps == [0.5]
@@ -153,8 +153,8 @@ def test_upload_stops_after_ten_failed_attempts(video: Path, monkeypatch: pytest
     sleeps: list[float] = []
     client = YouTubeClient(FakeService(videos=FakeResource(request)), sleep=sleeps.append)
 
-    with pytest.raises(UploadError, match=r"10 tentatives.*HTTP 503.*backendError"):
-        client.upload(video, "Vol", "Musique", "public", Config())
+    with pytest.raises(UploadError, match=r"10 attempt\(s\).*HTTP 503.*backendError"):
+        client.upload(video, "Flight", "Music", "public", Config())
 
     assert request.calls == 10
     assert sleeps == [0.25 * 2**attempt for attempt in range(1, 10)]
@@ -164,8 +164,11 @@ def test_upload_stops_after_ten_failed_attempts(video: Path, monkeypatch: pytest
     ("outcome", "error_type", "message"),
     [
         (http_error(400, "invalidTitle"), UploadError, r"HTTP 400.*invalidTitle"),
-        ((None, {}), UploadError, "aucun identifiant"),
-        (RefreshError("invalid_grant"), FpvError, r"Autorisation YouTube expirée ou révoquée.*Relancez"),
+        ((None, {}), UploadError, "no video ID"),
+        (
+            RefreshError("invalid_grant"), FpvError,
+            r"^YouTube authorization expired or was revoked\. Run the command again to reauthorize in the browser\.$",
+        ),
     ],
 )
 def test_upload_fails_without_retry(
@@ -176,7 +179,7 @@ def test_upload_fails_without_retry(
     client = YouTubeClient(FakeService(videos=FakeResource(request)), sleep=sleep)
 
     with pytest.raises(error_type, match=message):
-        client.upload(video, "Vol", "Musique", "public", Config())
+        client.upload(video, "Flight", "Music", "public", Config())
 
     assert request.calls == 1
     sleep.assert_not_called()
@@ -208,7 +211,7 @@ def test_add_to_playlist_retries_transient_error_and_uses_position_zero() -> Non
 @pytest.mark.parametrize(
     ("status", "reason", "message", "attempts"),
     [
-        (400, "manualSortRequired", "passez la playlist en tri Manuel", 1),
+        (400, "manualSortRequired", "Set the playlist sort order to Manual", 1),
         (403, "playlistForbidden", r"HTTP 403.*playlistForbidden", 1),
         (504, "backendError", r"HTTP 504.*backendError", 3),
     ],
@@ -238,14 +241,14 @@ def playlist_item(playlist_id: str, title: str, privacy: str, *, count: int | No
 
 def test_list_my_playlists_paginates_and_preserves_optional_count() -> None:
     playlists = FakeResource(
-        FakeRequest({"items": [playlist_item("PL-1", "Vols de nuit", "public", count=0)], "nextPageToken": "next"}),
-        FakeRequest({"items": [playlist_item("PL-2", "Vols du jour", "unlisted")]}),
+        FakeRequest({"items": [playlist_item("PL-1", "Night Flights", "public", count=0)], "nextPageToken": "next"}),
+        FakeRequest({"items": [playlist_item("PL-2", "Daytime Flights", "unlisted")]}),
     )
     client = YouTubeClient(FakeService(playlists=playlists))
 
     assert client.list_my_playlists() == [
-        {"id": "PL-1", "title": "Vols de nuit", "privacyStatus": "public", "itemCount": 0},
-        {"id": "PL-2", "title": "Vols du jour", "privacyStatus": "unlisted"},
+        {"id": "PL-1", "title": "Night Flights", "privacyStatus": "public", "itemCount": 0},
+        {"id": "PL-2", "title": "Daytime Flights", "privacyStatus": "unlisted"},
     ]
     assert playlists.calls == [
         {"part": "snippet,status,contentDetails", "mine": True, "maxResults": 50, "pageToken": token}
@@ -317,7 +320,9 @@ def test_auth_refresh_error_runs_flow_and_atomically_replaces_token(
 
     creds.refresh.assert_called_once_with(request.return_value)
     assert_oauth_flow(cfg, mock_flow)
-    assert capsys.readouterr().out == "Autorisation YouTube expirée ou révoquée, réautorisation dans le navigateur…\n"
+    assert capsys.readouterr().out == (
+        "YouTube authorization expired or was revoked. Reopening the browser to reauthorize.\n"
+    )
     replace.assert_called_once()
     source, target = replace.call_args.args
     assert source != target == cfg.token_file
@@ -342,7 +347,7 @@ def test_auth_runs_flow_for_absent_or_unusable_token(
 
     assert_oauth_flow(cfg, mock_flow)
     output = capsys.readouterr().out
-    assert ("réautorisation dans le navigateur…" in output) is (token_content is not None)
+    assert ("Reopening the browser to reauthorize." in output) is (token_content is not None)
     assert cfg.token_file.read_text(encoding="utf-8") == new_creds.to_json.return_value
 
 
@@ -365,7 +370,7 @@ def test_auth_missing_client_secret_points_to_readme(credentials_config: Config,
     cfg = credentials_config
     cfg.client_secret_file.unlink()
 
-    with pytest.raises(FpvError, match=r"client_secret\.json.*Configuration de l'API YouTube.*README"):
+    with pytest.raises(FpvError, match=r"client_secret\.json.*YouTube API setup.*README"):
         get_credentials(cfg)
 
     mock_flow.assert_not_called()
@@ -398,25 +403,25 @@ def cli_youtube(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[Fa
 def test_cli_auth_displays_channel_title(
     cli_youtube: Callable[[FakeService], list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    channels = FakeResource(FakeRequest({"items": [{"snippet": {"title": "Ma chaîne FPV"}}]}))
+    channels = FakeResource(FakeRequest({"items": [{"snippet": {"title": "My FPV Channel"}}]}))
 
     assert main(["auth", *cli_youtube(FakeService(channels=channels))]) == 0
     assert channels.calls == [{"part": "snippet", "mine": True}]
-    assert capsys.readouterr().out == "Connecté à la chaîne : Ma chaîne FPV\n"
+    assert capsys.readouterr().out == "Connected to channel: My FPV Channel\n"
 
 
 def test_cli_playlists_displays_table(
     cli_youtube: Callable[[FakeService], list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:
     playlists = FakeResource(FakeRequest({"items": [
-        playlist_item("PL-1", "Vols de nuit", "public", count=2),
-        playlist_item("PL-2", "Vols du jour", "unlisted"),
+        playlist_item("PL-1", "Night Flights", "public", count=2),
+        playlist_item("PL-2", "Daytime Flights", "unlisted"),
     ]}))
 
     assert main(["playlists", *cli_youtube(FakeService(playlists=playlists))]) == 0
     rows = [re.split(r" {2,}", line) for line in capsys.readouterr().out.splitlines()]
     assert rows == [
-        ["ID", "Titre", "Confidentialité", "Nombre de vidéos"],
-        ["PL-1", "Vols de nuit", "public", "2"],
-        ["PL-2", "Vols du jour", "unlisted", "—"],
+        ["ID", "Title", "Visibility", "Video count"],
+        ["PL-1", "Night Flights", "public", "2"],
+        ["PL-2", "Daytime Flights", "unlisted", "—"],
     ]

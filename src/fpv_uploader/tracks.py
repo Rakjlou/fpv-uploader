@@ -17,7 +17,7 @@ _LICENSE = "youtube-audio-library"
 
 
 class TracksError(FpvError):
-    """Erreur du catalogue des morceaux."""
+    """Error reading, validating, or updating the tracks file."""
 
 
 @dataclass
@@ -38,11 +38,11 @@ def _read_catalog(path: Path) -> list[dict[str, Any]]:
     except FileNotFoundError:
         raise
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise TracksError(f"Impossible de lire le catalogue {path} : {exc}") from exc
+        raise TracksError(f"Cannot read {path}: {exc}") from exc
 
     entries = data.get("tracks") if isinstance(data, dict) else None
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
-        raise TracksError(f"Le catalogue {path} doit contenir une liste de morceaux sous la clé tracks.")
+        raise TracksError(f"{path} must contain a list under the tracks key.")
     return entries
 
 
@@ -56,7 +56,7 @@ def load_tracks(cfg: Config) -> list[Track]:
         entries = _read_catalog(cfg.tracks_file)
     except FileNotFoundError as exc:
         raise TracksError(
-            f"Catalogue absent ({cfg.tracks_file}). Lancez `fpv-uploader tracks sync`."
+            f"{cfg.tracks_file} is missing. Run `fpv-uploader tracks sync`."
         ) from exc
 
     tracks = []
@@ -81,7 +81,7 @@ def _audio_files(directory: Path) -> list[Path]:
             key=lambda path: path.name,
         )
     except OSError as exc:
-        raise TracksError(f"Impossible de lire le dossier des morceaux {directory} : {exc}") from exc
+        raise TracksError(f"Cannot read tracks folder {directory}: {exc}") from exc
 
 
 def validate_tracks(
@@ -91,33 +91,33 @@ def validate_tracks(
     missing = [path.name for path in _audio_files(cfg.tracks_dir) if path not in catalog_paths]
     errors = []
     if missing:
-        errors.append(f"Fichiers sans entrée : {', '.join(missing)}. Lancez `fpv-uploader tracks sync`.")
+        errors.append(f"Files missing from tracks.yaml: {', '.join(missing)}. Run `fpv-uploader tracks sync`.")
 
     min_duration = 2 * cfg.crossfade_seconds
     usable = []
     for index, track in enumerate(tracks, start=1):
-        label = track.file or f"Entrée {index}"
+        label = track.file or f"Entry {index}"
         problems = []
         if track.license != _LICENSE:
-            problems.append(f"licence attendue {_LICENSE} (valeur : {track.license!r})")
+            problems.append(f"expected license {_LICENSE} (found {track.license!r})")
         for key in ("file", "title", "artist"):
             if not getattr(track, key).strip():
-                problems.append(f"champ {key} vide")
+                problems.append(f"empty {key} field")
         if not 0 < track.duration < math.inf:
-            problems.append("durée invalide (valeur finie supérieure à 0 attendue)")
+            problems.append("invalid duration (expected a finite value greater than 0)")
         elif track.duration < min_duration:
-            problems.append(f"durée trop courte pour le crossfade (minimum {min_duration:g} s)")
+            problems.append(f"duration too short for the crossfade (minimum {min_duration:g} s)")
         if problems:
-            errors.append(f"{label} : {', '.join(problems)}.")
+            errors.append(f"{label}: {', '.join(problems)}.")
 
         if track.file.strip() and not track.path(cfg).is_file():
             if warnings is not None:
-                warnings.append(f"Entrée orpheline ignorée : {track.file}")
+                warnings.append(f"Skipped orphaned tracks.yaml entry: {track.file}")
         elif not problems:
             usable.append(track)
 
     if not usable:
-        errors.append("Aucun morceau utilisable.")
+        errors.append("No usable tracks.")
     if errors:
         raise TracksError("\n".join(errors))
     return usable
@@ -128,12 +128,12 @@ def _track_from_file(path: Path, ffprobe: Path) -> Track:
     try:
         duration = media_duration(info)
     except (KeyError, TypeError, ValueError) as exc:
-        raise TracksError(f"Durée ffprobe invalide pour {path.name}.") from exc
+        raise TracksError(f"ffprobe reported an invalid duration for {path.name}.") from exc
     if not math.isfinite(duration) or duration <= 0:
-        raise TracksError(f"Durée ffprobe invalide pour {path.name}.")
+        raise TracksError(f"ffprobe reported an invalid duration for {path.name}.")
 
-    # Les MP3 de la Bibliothèque audio YouTube sont dépourvus de tags ID3.
-    # Le nom « Titre - Artiste.mp3 » fournit ces valeurs en l'absence de tags.
+    # MP3s from the YouTube Audio Library lack ID3 tags.
+    # When tags are absent, take the title and artist from the filename "Title - Artist.mp3".
     title, _, artist = path.stem.partition(" - ")
     tags = {key.lower(): value for key, value in info["format"].get("tags", {}).items()}
     return Track(
@@ -164,7 +164,7 @@ def _write_catalog(path: Path, entries: list[dict[str, Any]]) -> None:
         os.replace(temp_path, path)
         temp_path = None
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise TracksError(f"Impossible d'écrire le catalogue {path} : {exc}") from exc
+        raise TracksError(f"Cannot write {path}: {exc}") from exc
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

@@ -26,12 +26,12 @@ def tag8_8svb(values: list[int]) -> bytes:
 
 
 def tag2_3s32_16bit(values: list[int]) -> bytes:
-    # sélecteur 3 (tailles explicites), trois champs de 16 bits petit-boutistes
+    # Selector 3 (explicit sizes), with three 16-bit little-endian fields
     return bytes([0xD5]) + b"".join((v & 0xFFFF).to_bytes(2, "little") for v in values)
 
 
 def tag8_4s16(values: list[int]) -> bytes:
-    # chaque champ sur 16 bits (sélecteur 3), sans demi-octet en attente
+    # Each field is 16 bits (selector 3), with no pending nibble
     return bytes([0xFF]) + b"".join(((v & 0xFFFF) >> 8 & 0xFF).to_bytes(1) + (v & 0xFF).to_bytes(1) for v in values)
 
 
@@ -95,7 +95,7 @@ def frames(n: int) -> list[dict]:
 
 
 def build_log(n: int = 9) -> tuple[bytes, list[dict]]:
-    # I interval 4, P interval 2 : trames aux itérations 0 (I), 2 (P), 4 (I), 6 (P)...
+    # An I interval of 4 and a P interval of 2 give frames at iterations 0 (I), 2 (P), 4 (I), 6 (P), and so on
     fs = frames(n)
     body = bytearray(HEADER.encode())
     body += b"S" + uvb(1) + uvb(0)
@@ -104,7 +104,7 @@ def build_log(n: int = 9) -> tuple[bytes, list[dict]]:
         if k % 2 == 0:
             body += i_frame(f)
         else:
-            # après une trame I, les deux trames de référence sont cette trame I
+            # After an I frame, both reference frames point to that I frame
             body += p_frame(f, fs[k - 1], fs[k - 1])
     body += b"E" + bytes([15]) + uvb(4)
     body += b"E\xffEnd of log\x00" + b"\xff" * 64
@@ -153,5 +153,5 @@ def test_corrupt_bytes_resynchronise_on_next_i_frame() -> None:
 
 def test_unsupported_data_version() -> None:
     data, _ = build_log()
-    with pytest.raises(BlackboxError, match="Version"):
+    with pytest.raises(BlackboxError, match="Unsupported blackbox data version"):
         decode_log(data.replace(b"Data version:2", b"Data version:1"))

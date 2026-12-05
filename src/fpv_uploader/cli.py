@@ -13,7 +13,7 @@ from .youtube import connect
 
 
 def _print_playlists(playlists: list[dict[str, str | int]]) -> None:
-    rows = [("ID", "Titre", "Confidentialité", "Nombre de vidéos")]
+    rows = [("ID", "Title", "Visibility", "Video count")]
     rows.extend(
         (str(item["id"]), str(item["title"]), str(item["privacyStatus"]), str(item.get("itemCount", "—")))
         for item in playlists
@@ -25,27 +25,27 @@ def _print_playlists(playlists: list[dict[str, str | int]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fpv-uploader")
-    parser.add_argument("--debug", action="store_true", help="Afficher la trace complète en cas d'erreur.")
+    parser.add_argument("--debug", action="store_true", help="Show the full traceback on error.")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    run = commands.add_parser("run", help="Traiter les vidéos FPV.")
+    run = commands.add_parser("run", help="Process FPV videos.")
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--unlisted", action="store_true")
-    run.add_argument("--state", type=Path, metavar="FICHIER")
+    run.add_argument("--state", type=Path, metavar="FILE")
 
-    tracks = commands.add_parser("tracks", help="Gérer le catalogue des morceaux.")
+    tracks = commands.add_parser("tracks", help="Manage tracks.yaml.")
     track_commands = tracks.add_subparsers(dest="tracks_command", required=True)
-    sync = track_commands.add_parser("sync", help="Ajouter les nouveaux morceaux au catalogue.")
+    sync = track_commands.add_parser("sync", help="Add new tracks to tracks.yaml.")
 
-    importer = commands.add_parser("import", help="Importer un vol : vidéo de la carte SD et blackbox du drone.")
-    importer.add_argument("--keep", action="store_true", help="Ne rien effacer (carte SD et flash du drone).")
-    importer.add_argument("--port", metavar="COM", help="Port série du drone (détecté sinon).")
-    importer.add_argument("--sd", type=Path, metavar="LECTEUR", help="Racine de la carte SD (détectée sinon).")
+    importer = commands.add_parser("import", help="Import a flight's SD card video and blackbox logs.")
+    importer.add_argument("--keep", action="store_true", help="Keep the SD card video and the drone's blackbox flash intact.")
+    importer.add_argument("--port", metavar="PORT", help="Drone serial port (auto-detected if omitted).")
+    importer.add_argument("--sd", type=Path, metavar="PATH", help="SD card root path (auto-detected if omitted).")
 
-    auth = commands.add_parser("auth", help="Autoriser l'accès à YouTube.")
-    playlists = commands.add_parser("playlists", help="Lister les playlists YouTube.")
+    auth = commands.add_parser("auth", help="Authorize access to YouTube.")
+    playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     for command in (run, importer, sync, auth, playlists):
-        command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FICHIER")
+        command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
         args = parser.parse_args(argv)
@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             run_import(cfg, keep=args.keep, port=args.port, card=args.sd, progress=progress)
             return 0
         if args.command == "auth":
-            print(f"Connecté à la chaîne : {connect(cfg).channel_title()}")
+            print(f"Connected to channel: {connect(cfg).channel_title()}")
             return 0
         if args.command == "playlists":
             _print_playlists(connect(cfg).list_my_playlists())
@@ -71,9 +71,9 @@ def main(argv: list[str] | None = None) -> int:
 
         added = sync_tracks(cfg, resolve_ffprobe(cfg))
         if not added:
-            print("tracks.yaml est à jour")
+            print("tracks.yaml is up to date")
         for track in added:
-            note = " (artiste inconnu)" if track.artist == "Unknown" else ""
+            note = " (unknown artist)" if track.artist == "Unknown" else ""
             print(f"{track.title} — {track.artist}{note}")
         return 0
     except FpvError as exc:

@@ -17,7 +17,7 @@ def state() -> State:
         title="Air75II - Flight #25",
         youtube_id="abc123",
         playlist_item_id=None,
-        tracks=["Écho - Les Ondes.mp3"],
+        tracks=["Echo © - Sound Waves.mp3"],
         uploaded_at="2026-11-28T17:00:00+01:00",
     )
     return State(
@@ -58,7 +58,7 @@ def test_state_round_trip(tmp_path: Path, state: State) -> None:
     raw = path.read_text(encoding="utf-8")
     assert json.loads(raw) == asdict(state)
     assert '  "version": 1,' in raw.splitlines()
-    assert "Écho - Les Ondes.mp3" in raw
+    assert "Echo © - Sound Waves.mp3" in raw
     assert load_state(path, start_index=99) == (state, True)
     assert list(path.parent.iterdir()) == [path]
 
@@ -75,11 +75,11 @@ def test_replace_failure_preserves_existing_state(
         assert source.parent == path.parent
         assert destination == path
         assert json.loads(source.read_text(encoding="utf-8")) == asdict(updated)
-        raise OSError("Échec de remplacement simulé")
+        raise OSError("Simulated replacement failure")
 
     monkeypatch.setattr(state_module.os, "replace", fail_replace)
 
-    with pytest.raises(OSError, match="Échec de remplacement simulé"):
+    with pytest.raises(OSError, match="Simulated replacement failure"):
         save_state(path, updated)
 
     assert path.read_bytes() == original
@@ -89,10 +89,10 @@ def test_replace_failure_preserves_existing_state(
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        ('{"version":', "JSON invalide"),
-        ('{"version": 2}', "Version d'état inconnue"),
-        ('{"version": true}', "Version d'état inconnue"),
-        ('{"version": 1, "next_index": 25, "audio_cursor": 0, "videos": {"abc": {}}}', "Enregistrement vidéo"),
+        ('{"version":', "Invalid JSON"),
+        ('{"version": 2}', "Unknown state file version"),
+        ('{"version": true}', "Unknown state file version"),
+        ('{"version": 1, "next_index": 25, "audio_cursor": 0, "videos": {"abc": {}}}', "Invalid video record"),
     ],
 )
 def test_load_rejects_corrupt_state(tmp_path: Path, content: str, message: str) -> None:

@@ -1,8 +1,8 @@
-"""Client MSP v2 minimal pour lire et effacer la flash blackbox d'un contrôleur Betaflight par USB.
+"""Minimal MSP v2 client for reading and erasing a Betaflight flight controller's blackbox flash over USB.
 
-Commandes (msp_protocol.h / msp.c, Betaflight 2026.6) : MSP_FC_VARIANT, MSP_FC_VERSION,
-MSP_DATAFLASH_SUMMARY, MSP_DATAFLASH_READ (blocs de 4096 octets, sans compression), MSP_DATAFLASH_ERASE.
-Pendant l'effacement, le contrôleur ne répond plus du tout pendant plusieurs secondes.
+Commands from msp_protocol.h and msp.c (Betaflight 2026.6) include MSP_FC_VARIANT, MSP_FC_VERSION,
+MSP_DATAFLASH_SUMMARY, MSP_DATAFLASH_READ (uncompressed 4096-byte blocks), and MSP_DATAFLASH_ERASE.
+The flight controller stops responding for several seconds during an erase.
 """
 import struct
 import time
@@ -17,11 +17,11 @@ from .errors import FpvError
 MSP_FC_VARIANT, MSP_FC_VERSION = 2, 3
 MSP_DATAFLASH_SUMMARY, MSP_DATAFLASH_READ, MSP_DATAFLASH_ERASE = 70, 71, 72
 CHUNK = 4096
-STM32_VCP = (0x0483, 0x5740)  # port série USB des cartes STM32
+STM32_VCP = (0x0483, 0x5740)  # USB serial port on STM32 boards
 
 
 class MspError(FpvError):
-    """Communication impossible avec le contrôleur de vol."""
+    """Communication with the flight controller failed."""
 
 
 @dataclass
@@ -57,7 +57,7 @@ class Msp:
         try:
             self.serial = serial.Serial(port, 115200, timeout=timeout)
         except serial.SerialException as exc:
-            raise MspError(f"Impossible d'ouvrir {port} : {exc}. Betaflight Configurator est-il encore connecté ?") from exc
+            raise MspError(f"Cannot open {port}: {exc}. Is Betaflight Configurator still connected?") from exc
         self.port = port
         time.sleep(0.2)
         self.serial.reset_input_buffer()
@@ -74,7 +74,7 @@ class Msp:
     def _read(self, n: int) -> bytes:
         data = self.serial.read(n)
         if len(data) != n:
-            raise MspError(f"Pas de réponse du contrôleur de vol sur {self.port}.")
+            raise MspError(f"No response from the drone on {self.port}.")
         return data
 
     def send(self, cmd: int, payload: bytes = b"") -> None:
@@ -86,17 +86,17 @@ class Msp:
             if self._read(1) == b"$" and self._read(1) == b"X":
                 break
         else:
-            raise MspError("Flux MSP désynchronisé.")
+            raise MspError("MSP stream is out of sync.")
         direction = self._read(1)
         header = self._read(5)
         _, reply_cmd, size = struct.unpack("<BHH", header)
         data = self._read(size)
         if self._read(1)[0] != _crc8_dvb_s2(header + data):
-            raise MspError("Réponse MSP corrompue (CRC).")
+            raise MspError("Corrupt MSP response (CRC mismatch).")
         if direction != b">":
-            raise MspError(f"Le contrôleur a refusé la commande MSP {reply_cmd}.")
+            raise MspError(f"The drone rejected MSP command {reply_cmd}.")
         if reply_cmd != cmd:
-            raise MspError(f"Réponse MSP inattendue ({reply_cmd} au lieu de {cmd}).")
+            raise MspError(f"Unexpected MSP response (received {reply_cmd}, expected {cmd}).")
         return data
 
     def request(self, cmd: int, payload: bytes = b"") -> bytes:
@@ -111,7 +111,7 @@ class Msp:
     def flash_summary(self) -> FlashSummary:
         data = self.request(MSP_DATAFLASH_SUMMARY)
         if len(data) < 13:
-            raise MspError("Résumé de la flash blackbox illisible.")
+            raise MspError("Cannot read the blackbox flash summary.")
         flags, _, total, used = struct.unpack("<BIII", data[:13])
         return FlashSummary(ready=bool(flags & 1), supported=bool(flags & 2), total=total, used=used)
 
@@ -119,7 +119,7 @@ class Msp:
         data = self.request(MSP_DATAFLASH_READ, struct.pack("<IHB", address, size, 0))
         reply_address, length, compression = struct.unpack("<IHB", data[:7])
         if reply_address != address or compression != 0 or length != len(data) - 7 or length == 0:
-            raise MspError(f"Lecture de la flash incohérente à l'adresse {address}.")
+            raise MspError(f"Invalid blackbox flash read at address {address}.")
         return data[7:]
 
     def download_flash(self, used: int, progress: Callable[[int, int], None] | None = None) -> bytes:
@@ -131,7 +131,7 @@ class Msp:
         return bytes(out)
 
     def erase_flash(self, timeout: float = 300.0, tick: Callable[[float], None] | None = None) -> None:
-        """Efface toute la flash puis attend qu'elle soit prête et vide. Le contrôleur ne répond pas pendant l'effacement."""
+        """Erase all blackbox flash and wait until it is ready and empty."""
         self.send(MSP_DATAFLASH_ERASE)
         start = time.monotonic()
         while time.monotonic() - start < timeout:
@@ -145,11 +145,11 @@ class Msp:
                 continue
             if summary.ready and summary.used == 0:
                 return
-        raise MspError("L'effacement de la flash blackbox n'a pas abouti dans le temps imparti.")
+        raise MspError("The blackbox flash erase did not finish in time.")
 
 
 def find_flight_controller(port: str | None = None) -> tuple[Msp, str]:
-    """Ouvre le premier port qui répond comme un contrôleur Betaflight. Renvoie le client et son identité."""
+    """Open the first port that responds as a Betaflight flight controller. Return the client and controller identity."""
     if port:
         candidates = [port]
     else:
@@ -166,11 +166,11 @@ def find_flight_controller(port: str | None = None) -> tuple[Msp, str]:
         try:
             identity = msp.identify()
             if not identity.startswith("BTFL"):
-                raise MspError(f"{device} n'est pas un contrôleur Betaflight ({identity}).")
+                raise MspError(f"Expected a Betaflight drone on {device} (found {identity}).")
             msp.serial.timeout = 2.0
             return msp, identity
         except MspError:
             msp.close()
             if port:
                 raise
-    raise MspError("Aucun drone détecté en USB. Branchez-le (sans batterie suffit) et fermez Betaflight Configurator.")
+    raise MspError("No drone detected over USB. Plug it in (USB power is enough) and close Betaflight Configurator.")

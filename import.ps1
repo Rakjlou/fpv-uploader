@@ -1,6 +1,6 @@
-# Importe un vol : blackbox du drone (USB) + video de la carte SD, dans videos/vol_...
-# Exemples :  .\import.ps1          (import, puis efface la carte SD et la flash du drone)
-#             .\import.ps1 --keep   (n'efface rien)
+# Import blackbox logs over USB and the SD card video into videos/flight_<timestamp>.
+# Examples  .\import.ps1          (import, then delete the SD card video and erase the drone's blackbox flash)
+#           .\import.ps1 --keep   (preserve both originals)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8

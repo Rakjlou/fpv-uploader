@@ -1,5 +1,5 @@
-# Import du vol, puis (apres appui sur Entree) montage et upload YouTube.
-# Les options sont passees a l'upload, ex. .\import-upload.ps1 --unlisted
+# Import the flight, then wait for Enter before editing and uploading to YouTube.
+# Options apply to the upload. For example, .\import-upload.ps1 --unlisted
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8

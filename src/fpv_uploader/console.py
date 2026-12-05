@@ -1,4 +1,4 @@
-"""Affichage de la progression des étapes longues dans la console."""
+"""Console progress display for long operations."""
 import sys
 import time
 from collections.abc import Callable
@@ -8,14 +8,14 @@ BAR = 24
 
 
 def format_clock(seconds: int) -> str:
-    """m:ss, ou h:mm:ss au-delà d'une heure (format des chapitres YouTube)."""
+    """Format as m:ss, or h:mm:ss from one hour onward, for YouTube chapters."""
     minutes, seconds = divmod(max(0, int(seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
 def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
-    """Barre de progression réécrite sur place dans un terminal, une ligne tous les 10 % sinon."""
+    """Update the progress bar in place in a terminal, or print a line every 10% elsewhere."""
     stream = stream or sys.stdout
     interactive = stream.isatty()
     start = time.monotonic()
@@ -37,8 +37,8 @@ def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
             bar = "█" * filled + "░" * (BAR - filled)
             detail = f"{done}/{total} {unit}".rstrip() if unit else ""
             speed = f"{rate:.0f} {unit}/s" if unit and rate else ""
-            eta = f"reste {format_clock(round((total - done) / rate))}" if rate and not finished else format_clock(round(elapsed))
-            line = f"    {label:<14} {bar} {frac * 100:3.0f} %  {detail}  {speed}  {eta}"
+            eta = f"{format_clock(round((total - done) / rate))} remaining" if rate and not finished else format_clock(round(elapsed))
+            line = f"    {label:<14} {bar} {frac * 100:3.0f}%  {detail}  {speed}  {eta}"
             stream.write("\r" + line.rstrip() + " " * 4)
             if finished:
                 stream.write("\n")
@@ -47,7 +47,7 @@ def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
             decile = int(frac * 10)
             if decile != state["decile"] or finished:
                 state["decile"] = decile
-                stream.write(f"    {label} : {frac * 100:3.0f} %\n")
+                stream.write(f"    {label}: {frac * 100:3.0f}%\n")
                 stream.flush()
         if finished:
             state["done"] = True

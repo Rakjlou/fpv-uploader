@@ -12,7 +12,7 @@ RATE = 800.0
 
 def make_flight(t0: float, duration: float, rng: np.random.Generator) -> Flight:
     t = t0 + np.arange(0, duration, 1 / RATE)
-    # gyro lisse : bruit blanc filtré, quelques centaines de °/s
+    # Smooth gyro readings from filtered white noise, on the order of a few hundred degrees per second
     raw = rng.normal(size=(len(t), 3))
     kernel = np.hanning(161)
     gyro = np.stack([np.convolve(raw[:, k], kernel / kernel.sum(), "same") for k in range(3)], 1) * 2000
@@ -26,7 +26,7 @@ def make_flight(t0: float, duration: float, rng: np.random.Generator) -> Flight:
 
 def make_flow(flights: list[Flight], drift: float, offset: float, duration: float, rng: np.random.Generator):
     times = np.arange(0, duration, 1 / 30)
-    times = times[rng.random(len(times)) > 0.15]  # images manquantes, comme le DVR
+    times = times[rng.random(len(times)) > 0.15]  # missing frames, as with the DVR
     rows = []
     for t0, t1 in zip(times[:-1], times[1:]):
         a, b = t0 * (1 + drift) + offset, t1 * (1 + drift) + offset
@@ -73,14 +73,14 @@ def test_find_clock_rejects_unrelated_video(scenario) -> None:
 def test_chapters_follow_youtube_rules(scenario) -> None:
     flights, _ = scenario
     clock = ClockModel(drift=0.0, offset=10.0)
-    chapters = build_chapters(flights, clock, 160, "Intro", lambda k: f"Vol {k}")
-    assert chapters == [(0, "Intro"), (10, "Vol 1"), (65, "Vol 2"), (110, "Vol 3")]
-    assert format_chapters(chapters).splitlines()[1] == "0:10 Vol 1"
-    # premier vol dès le début : il prend la place de l'intro
+    chapters = build_chapters(flights, clock, 160, "Intro", lambda k: f"Flight {k}")
+    assert chapters == [(0, "Intro"), (10, "Flight 1"), (65, "Flight 2"), (110, "Flight 3")]
+    assert format_chapters(chapters).splitlines()[1] == "0:10 Flight 1"
+    # The first flight starts immediately and takes the intro's place
     early = ClockModel(drift=0.0, offset=15.0)
-    assert build_chapters(flights, early, 160, "Intro", lambda k: f"Vol {k}")[0] == (0, "Vol 1")
-    # moins de 3 chapitres possibles : aucun chapitre
-    assert build_chapters(flights[:1], clock, 160, "Intro", lambda k: f"Vol {k}") == []
+    assert build_chapters(flights, early, 160, "Intro", lambda k: f"Flight {k}")[0] == (0, "Flight 1")
+    # Omit chapters when fewer than three are possible
+    assert build_chapters(flights[:1], clock, 160, "Intro", lambda k: f"Flight {k}") == []
     assert format_clock(3725) == "1:02:05"
 
 
@@ -92,7 +92,7 @@ def test_overlay_is_deterministic_and_sized(scenario) -> None:
     frame = renderer.render(900)
     assert len(frame) == 1920 * 1080 * 3
     assert renderer.render(900) == frame
-    assert renderer.render(0) != frame  # avant le premier vol : panneaux vides
+    assert renderer.render(0) != frame  # panels are empty before the first flight
 
 
 def test_throttle_lookup_matches_firmware_endpoints() -> None:
@@ -108,6 +108,6 @@ def test_window_check_drops_isolated_outlier() -> None:
     good = np.array([-0.018, -0.030, -0.008, -0.008, 0.0, -0.002, -0.004, 0.008, -0.012, -0.002, -0.010, 0.020])
     bias, std, worst, outliers = _check_residuals(np.append(good, 0.152))
     assert outliers == 1 and worst <= 0.030 and std < 0.020
-    # fenêtres dispersées : la vidéo ne correspond pas aux journaux
-    with pytest.raises(SyncError, match="concordent"):
+    # The windows disagree because the video does not match the logs
+    with pytest.raises(SyncError, match=r"10-second window\(s\) agree"):
         _check_residuals(np.array([-0.3, -0.1, 0.0, 0.12, 0.25, -0.2, 0.3, 0.06]))
