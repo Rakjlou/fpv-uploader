@@ -5,6 +5,7 @@ la carte SD et la flash blackbox du drone est effacée, pour que le prochain vol
 """
 import hashlib
 import os
+import shutil
 import string
 import sys
 from collections.abc import Callable
@@ -117,6 +118,21 @@ def _download_logs(msp: Msp, destination: Path, out: Callable[[str], None], prog
     return len(logs)
 
 
+def _fill_flight_folder(msp: Msp, videos: list[Path], folder: Path, out: Callable[[str], None],
+                        progress: Callable[[str, str], ProgressFn] | None) -> int:
+    """Télécharge la blackbox et copie la vidéo dans le dossier de vol. Renvoie le nombre de journaux."""
+    out("Téléchargement de la blackbox (USB, environ 90 Ko/s)")
+    n_logs = _download_logs(msp, folder / "blackbox.bbl", out, progress("Blackbox", "o") if progress else None)
+    if not videos:
+        raise FpvError("Aucune vidéo sur la carte SD : rien n'a été importé ni effacé."
+                       if n_logs else "Ni vidéo sur la carte SD ni journal blackbox sur le drone : rien à importer.")
+    video = videos[0]
+    out(f"Copie de la vidéo {video.name} ({video.stat().st_size / 1e6:.0f} Mo)")
+    _copy_verified(video, folder / video.name, progress("Vidéo", "o") if progress else None)
+    out("    copie vérifiée (SHA-256)")
+    return n_logs
+
+
 def run_import(
     cfg: Config,
     *,
@@ -144,34 +160,24 @@ def run_import(
             raise FpvError(f"Impossible de créer {folder} : {exc}") from exc
         out(f"Dossier de vol : {folder}")
 
-        out("Téléchargement de la blackbox (USB, environ 90 Ko/s)")
-        n_logs = _download_logs(msp, folder / "blackbox.bbl", out,
-                                progress("Blackbox", "o") if progress else None)
-        if n_logs == 0 and not videos:
-            folder.rmdir()
-            raise FpvError("Ni vidéo sur la carte SD ni journal blackbox sur le drone : rien à importer.")
-        if n_logs and not videos:
-            raise FpvError(f"Journaux blackbox enregistrés dans {folder}, mais aucune vidéo sur la carte SD. "
-                           "Rien n'a été effacé.")
-
-        if videos:
-            video = videos[0]
-            size = video.stat().st_size
-            out(f"Copie de la vidéo {video.name} ({size / 1e6:.0f} Mo)")
-            _copy_verified(video, folder / video.name, progress("Vidéo", "o") if progress else None)
-            out("    copie vérifiée (SHA-256)")
+        try:
+            n_logs = _fill_flight_folder(msp, videos, folder, out, progress)
+        except BaseException:
+            # rien n'a encore été effacé : un dossier incomplet bloquerait le prochain upload
+            shutil.rmtree(folder, ignore_errors=True)
+            out(f"Import interrompu : {folder.name} supprimé, la carte SD et la flash du drone sont intactes.")
+            raise
 
         if keep:
             out("--keep : la carte SD et la flash du drone sont conservées.")
             return folder
 
         out("Préparation du prochain vol")
-        if videos:
-            try:
-                videos[0].unlink()
-            except OSError as exc:
-                raise FpvError(f"Impossible de supprimer {videos[0]} de la carte SD : {exc}") from exc
-            out(f"    {videos[0].name} supprimée de la carte SD")
+        try:
+            videos[0].unlink()
+        except OSError as exc:
+            raise FpvError(f"Impossible de supprimer {videos[0]} de la carte SD : {exc}") from exc
+        out(f"    {videos[0].name} supprimée de la carte SD")
         if n_logs:
             out("    effacement de la flash blackbox (le drone ne répond plus pendant quelques secondes)")
             try:

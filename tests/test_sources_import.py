@@ -174,3 +174,26 @@ def test_import_keeps_everything_when_copy_check_fails(import_setup, monkeypatch
     with pytest.raises(FpvError, match="ne correspond pas"):
         importer.run_import(cfg, card=card, out=lambda _: None)
     assert video.exists() and not msp.serial.erased
+
+
+def test_import_failure_removes_incomplete_folder(import_setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    # une copie interrompue ne doit pas laisser un dossier « journaux sans vidéo » qui bloquerait l'upload
+    cfg, card, video, msp, _ = import_setup
+
+    def broken_copy(source, destination, progress):
+        raise FpvError("lecture de la carte SD impossible")
+
+    monkeypatch.setattr(importer, "_copy_verified", broken_copy)
+    with pytest.raises(FpvError, match="carte SD impossible"):
+        importer.run_import(cfg, card=card, out=lambda _: None)
+    assert list(cfg.videos_dir.iterdir()) == []
+    assert video.exists() and not msp.serial.erased
+
+
+def test_import_without_video_keeps_nothing(import_setup) -> None:
+    cfg, card, video, msp, _ = import_setup
+    video.unlink()
+    with pytest.raises(FpvError, match="Aucune vidéo"):
+        importer.run_import(cfg, card=card, out=lambda _: None)
+    assert list(cfg.videos_dir.iterdir()) == []
+    assert not msp.serial.erased
