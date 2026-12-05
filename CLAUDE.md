@@ -78,7 +78,9 @@ To call Codex, write the brief to a file in the scratchpad, then run it non-inte
 codex exec -m gpt-6.2-sol -s workspace-write -C <repo> -o <scratchpad>/codex-out.md - < <scratchpad>/brief.md
 ```
 
-The brief states the exact scope, the files to touch, what not to touch, "run `uv run pytest -q`" and "do not commit". `-o` saves Codex's final summary to a file.
+The brief states the exact scope, the files to touch, what not to touch, and "do not commit". `-o` saves Codex's final summary to a file.
+
+**On Windows, Codex cannot run the test suite in its sandbox; Claude runs it.** The `workspace-write` sandbox blocks pytest's `tmp_path` (PermissionError, even with `--add-dir` for `%TEMP%` and the uv cache) and the named pipes that the TUI tests' asyncio subprocesses need. Only `danger-full-access` would work, and we do not use it. So the brief says "do not run the full test suite", and Claude runs `uv run pytest -q` after every Codex change. Codex may still try a single test file; if it fails on permissions, it must stop and say so instead of looking for a workaround.
 
 **Verify before using.** Check every external API, ffmpeg option or library call against its official docs (or `ffmpeg -h`, or by introspecting the installed package) before using it. Record the non-obvious reason in a comment next to the code, as in `render.py` and `youtube.py`.
 
