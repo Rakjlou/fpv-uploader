@@ -36,6 +36,10 @@ Raccourcis : double-cliquez sur **`upload.cmd`** (la fenêtre reste ouverte à l
 depuis PowerShell. Les deux exécutent `uv run fpv-uploader run` depuis le dossier du projet et acceptent les mêmes
 options (`--dry-run`, `--unlisted`, `--state …`).
 
+De même, **`import.cmd`** lance `fpv-uploader import` (options `--keep`, `--port`, `--sd`), et
+**`import-upload.cmd`** enchaîne les deux : import du vol, message « you can unplug the drone », appui sur Entrée,
+puis montage et upload (ses options, comme `--unlisted`, vont à l’upload). Si l’import échoue, rien n’est uploadé.
+
 | Commande | Effet |
 | --- | --- |
 | `uv run fpv-uploader run --dry-run` | Produit les MOV dans `output/` et affiche le titre, la durée, les morceaux et la description, sans appeler YouTube, déplacer les sources ni écrire l’état. |
