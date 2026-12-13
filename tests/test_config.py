@@ -16,6 +16,7 @@ def test_load_example(tmp_path: Path) -> None:
     defaults.write_text("{}", encoding="utf-8")
     assert cfg == load_config(defaults)
     assert cfg.crossfade_seconds == 5
+    assert cfg.overlay_style == "osd"
     assert cfg.video_extensions == [".avi"]
     assert cfg.playlist_id is None
     assert render_title(cfg, cfg.start_index) == "Air75II - Flight #25"
@@ -24,6 +25,12 @@ def test_load_example(tmp_path: Path) -> None:
         SimpleNamespace(title="Second", artist="Artist B"),
     ]
     assert render_description(cfg, 25, tracks) == "Music:\n- First — Artist A\n- Second — Artist B\n"
+
+
+def test_current_overlay_style(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("overlay_style: current", encoding="utf-8")
+    assert load_config(path).overlay_style == "current"
 
 
 def test_missing_config(tmp_path: Path) -> None:
@@ -68,6 +75,7 @@ def test_config_paths_are_relative_to_the_config_directory(tmp_path: Path) -> No
         ("start_index", "true"),
         ("start_index", "0"),
         ("audio_mode", "shuffle"),
+        ("overlay_style", "unknown"),
         ("crossfade_seconds", "-0.1"),
         ("crossfade_seconds", "false"),
         ("fade_out_seconds", "-1"),

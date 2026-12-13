@@ -100,7 +100,7 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     out(f"    → Video started {abs(clock.offset):.2f} s {start_note} the drone powered on, "
         f"clock drift {clock.drift * 1e3:+.2f} ms/s")
 
-    renderer = OverlayRenderer(flights, clock, duration, first_pts=float(pts[0]))
+    renderer = OverlayRenderer(flights, clock, duration, first_pts=float(pts[0]), style=cfg.overlay_style)
     covered = renderer.covered_frames() / max(1, renderer.n_frames)
     out(f"    Flight data covers {covered * 100:.0f}% of the video")
     chapters = build_chapters(flights, clock, duration, cfg.chapter_intro, lambda k: render_chapter_title(cfg, k))

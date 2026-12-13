@@ -9,6 +9,8 @@ import yaml
 
 from .errors import FpvError
 
+OVERLAY_STYLES = ("current", "osd")
+
 
 class ConfigError(FpvError):
     """Configuration or template error."""
@@ -48,6 +50,7 @@ class Config:
 
     ffmpeg_path: Path | None = None
     ffprobe_path: Path | None = None
+    overlay_style: str = "osd"
 
 
 class _Track(Protocol):
@@ -120,6 +123,8 @@ def load_config(path: Path) -> Config:
 
     if cfg.audio_mode not in ("random", "loop"):
         raise ConfigError("audio_mode must be random or loop.")
+    if cfg.overlay_style not in OVERLAY_STYLES:
+        raise ConfigError(f"overlay_style must be {' or '.join(OVERLAY_STYLES)}.")
     if not cfg.crossfade_seconds >= 0:
         raise ConfigError("crossfade_seconds must be at least 0.")
     if not cfg.fade_out_seconds >= 0:

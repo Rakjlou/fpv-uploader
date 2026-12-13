@@ -21,6 +21,7 @@ crossfade_seconds: 5             # crossfade between tracks (0 joins them direct
 fade_out_seconds: 3
 audio_bitrate: 192k
 aspect: "4:3"
+overlay_style: osd               # osd (analog OSD look) | current
 
 playlist_id: null                # required to publish; see `fpv-uploader playlists`
 category_id: "22"

@@ -94,7 +94,11 @@ After the upload, the tool moves each source (or the full flight folder) to `don
 
 The output is 1920×1080 H.264. The 4:3 video is in the center.
 The left side shows STICKS, POWER (current and voltage) and SIGNAL (RSSI in dBm).
-The right side shows ATTITUDE (a 3D drone), ROTATION (°/s), G-FORCE and MOTORS (RPM).
+The right side shows ATTITUDE (the drone from behind and from the side), ROLL, PITCH, ROTATION (°/s), G-FORCE and MOTORS (RPM).
+ROTATION and G-FORCE also show their peak value in small grey digits.
+
+By default (`overlay_style: osd`), the panels look like an analog Betaflight on-screen display.
+Set `overlay_style: current` for the previous flat panels with a 3D drone.
 
 The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
 All logs must come from one power-on of the drone.

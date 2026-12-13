@@ -5,6 +5,7 @@ The right panel shows the drone's 3D attitude, rotation rate, load factor, all f
 Each frame depends only on its timestamp, so rendering is reproducible.
 """
 import math
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -49,13 +50,18 @@ def _box(x0, x1, y0, y1, z0, z1):
 
 ARM = 0.55
 DUCT_R = 0.42
+DUCT_TOP = 0.12
+BODY_BOX = (-0.32, 0.32, -0.22, 0.22, -0.06, 0.06)
+CAMERA_BOX = (0.18, 0.40, -0.10, 0.10, 0.06, 0.24)
+LENS_BOX = (0.40, 0.43, -0.05, 0.05, 0.12, 0.20)
+BOX_FRONT_FACE = 1  # The +x face in the order returned by _box.
 # Body axes point forward (x), left (y), and up (z)
 MESH: list[tuple[np.ndarray, tuple[int, int, int]]] = []
 for _sx, _sy in [(1, 1), (1, -1), (-1, 1), (-1, -1)]:
-    MESH += [(np.array(f), ACC if _sx > 0 else GREY) for f in _cyl(_sx * ARM, _sy * ARM, DUCT_R, -0.08, 0.12)]
-MESH += [(np.array(f), (60, 64, 70)) for f in _box(-0.32, 0.32, -0.22, 0.22, -0.06, 0.06)]
-MESH += [(np.array(f), (40, 40, 44)) for f in _box(0.18, 0.40, -0.10, 0.10, 0.06, 0.24)]   # camera housing
-MESH += [(np.array(f), CYAN) for f in _box(0.40, 0.43, -0.05, 0.05, 0.12, 0.20)]           # lens
+    MESH += [(np.array(f), ACC if _sx > 0 else GREY) for f in _cyl(_sx * ARM, _sy * ARM, DUCT_R, -0.08, DUCT_TOP)]
+MESH += [(np.array(f), (60, 64, 70)) for f in _box(*BODY_BOX)]
+MESH += [(np.array(f), (40, 40, 44)) for f in _box(*CAMERA_BOX)]
+MESH += [(np.array(f), CYAN) for f in _box(*LENS_BOX)]
 # Betaflight quad X motor order is 0 rear right, 1 front right, 2 rear left, 3 front left
 PROPS = [(sx * ARM, sy * ARM) for sx, sy in [(-1, -1), (1, -1), (-1, 1), (1, 1)]]
 _ANGLES = 2 * np.pi * np.arange(20) / 20
@@ -144,9 +150,18 @@ def _nice(lo: float, hi: float, step: float) -> tuple[float, float]:
     return (a, b) if b > a else (a, a + step)
 
 
+def finite_runs(values: np.ndarray) -> Iterator[tuple[int, int]]:
+    """Yield start and exclusive end indices for each uninterrupted run of samples."""
+    splits = np.flatnonzero(np.diff(np.isfinite(values), prepend=False, append=False))
+    yield from zip(splits[::2], splits[1::2])
+
+
 GRAPH_X0, GRAPH_X1 = 46, 194
 STICK_R = 85
 STICKS_Y = (160, 390)
+STICK_REACH = STICK_R - 14
+GRAPH_TOP, GRAPH_BOTTOM = 46, 206  # Full-resolution pixels below the graph's y coordinate.
+GRAPH_TICK_FRACTIONS = (0.25, 0.5, 0.75)
 GRAPHS = (  # (y, title, [(series, color, unit, side, decimal places)])
     (540, "POWER", [("amps", ACC, "A", "left", 1), ("volts", CYAN, "V", "right", 2)]),
     (800, "SIGNAL", [("dbm", GREEN, "dBm", "left", 0)]),
@@ -162,11 +177,10 @@ class OverlayRenderer:
     size = (W, H)
     video_box = (PANEL, VIDEO_W, H)
 
-    def __init__(self, flights: list[Flight], clock: ClockModel, duration: float, first_pts: float = 0.0):
+    def __init__(self, flights: list[Flight], clock: ClockModel, duration: float, first_pts: float = 0.0,
+                 *, style: str):
+        self.style = style
         self.n_frames = int(math.ceil(duration * FPS - 1e-9))
-        self.f_lbl = ImageFont.truetype(str(FONT_PATH), 18)
-        self.f_val = ImageFont.truetype(str(FONT_PATH), 30)
-        self.f_small = ImageFont.truetype(str(FONT_PATH), 15)
 
         # Index i = frame k + TRAIL. The TRAIL frames before the video fill the stick trails.
         n = TRAIL + self.n_frames
@@ -185,17 +199,17 @@ class OverlayRenderer:
                 if values is not None:
                     self.data[key][inside] = values[nearest]
 
-        # Running peaks from the start of the video
+        # Exclude the stick pre-roll and keep peaks missing until the first measurement.
         def peak(values):
-            v = np.nan_to_num(values, nan=0.0)
-            v[:TRAIL] = 0
-            return np.maximum.accumulate(v)
+            v = values.copy()
+            v[:TRAIL] = np.nan
+            return np.fmax.accumulate(v)
         self.peak_rate, self.peak_g = peak(self.data["rate"]), peak(self.data["gforce"])
 
         # Compute the graphs' y coordinates in pixels once. Use NaN outside the logs.
         self.ranges, self.curves = {}, {}
         for y0, _, items in GRAPHS:
-            top, bottom = y0 + 46, y0 + 206
+            top, bottom = y0 + GRAPH_TOP, y0 + GRAPH_BOTTOM
             for key, *_ in items:
                 pool = [getattr(f, key) for f in flights if getattr(f, key) is not None]
                 if not pool:
@@ -209,8 +223,18 @@ class OverlayRenderer:
         self.span = span
         self.graph_x = (GRAPH_X0 + np.arange(span + 1) / span * (GRAPH_X1 - GRAPH_X0)).tolist()
 
-        self.ground = _ground_layer(DRONE_SIZE)
-        self.background = self._background()
+        if style == "current":
+            self.f_lbl = ImageFont.truetype(str(FONT_PATH), 18)
+            self.f_val = ImageFont.truetype(str(FONT_PATH), 30)
+            self.f_small = ImageFont.truetype(str(FONT_PATH), 15)
+            self.ground = _ground_layer(DRONE_SIZE)
+            self.background = self._background()
+        elif style == "osd":
+            from .overlay_osd import render_panels
+
+            self._render_osd = render_panels
+            # Only the panels are rewritten. The video area stays black.
+            self._osd_buffer = np.zeros((H, W, 3), dtype=np.uint8)
 
     def covered_frames(self) -> int:
         return int(self.covered[TRAIL:].sum())
@@ -228,10 +252,10 @@ class OverlayRenderer:
             d.line([cx, cy - r + 10, cx, cy + r - 10], fill=GRID, width=1)
             d.text((cx, cy + r + 8), label, font=self.f_small, fill=DIM, anchor="mt")
         for y0, title, items in GRAPHS:
-            top, bottom = y0 + 46, y0 + 206
+            top, bottom = y0 + GRAPH_TOP, y0 + GRAPH_BOTTOM
             d.text((cx, y0 + 10), title, font=self.f_lbl, fill=DIM, anchor="mm")
             d.rectangle([GRAPH_X0, top, GRAPH_X1, bottom], outline=GRID)
-            for frac in (0.25, 0.5, 0.75):
+            for frac in GRAPH_TICK_FRACTIONS:
                 y = bottom - frac * (bottom - top)
                 d.line([GRAPH_X0 + 1, y, GRAPH_X1 - 1, y], fill=(28, 31, 36))
             for key, colour, unit, side, _ in items:
@@ -258,15 +282,8 @@ class OverlayRenderer:
         yaw, thr, roll, pitch = self.data["sticks"][i]
         return (yaw, thr * 2 - 1), (roll, pitch)
 
-    def render(self, k: int) -> bytes:
-        i = k + TRAIL
-        live = bool(self.covered[i])
-        img = self.background.copy()
-        d = ImageDraw.Draw(img)
-        cx = PANEL // 2
-
-        # Sticks and trails
-        has_sticks = live and np.isfinite(self.data["sticks"][i]).all()
+    def stick_history(self, i: int):
+        has_sticks = self.covered[i] and np.isfinite(self.data["sticks"][i]).all()
         trails = ([], [])
         if has_sticks:
             for j in range(i - TRAIL + 1, i):
@@ -274,21 +291,40 @@ class OverlayRenderer:
                     for trail, point in zip(trails, self._stick_points(j)):
                         trail.append(point)
         current = self._stick_points(i) if has_sticks else ((0.0, -1.0), (0.0, 0.0))
+        return trails, current
+
+    def graph_window(self, i: int):
+        i0 = i - self.span
+        first = max(i0, 0)
+        return slice(first, i + 1), self.graph_x[first - i0:]
+
+    def render(self, k: int) -> bytes:
+        i = k + TRAIL
+        if self.style == "osd":
+            return self._render_osd(self, i, self._osd_buffer)
+        return self._render_current(i)
+
+    def _render_current(self, i: int) -> bytes:
+        live = bool(self.covered[i])
+        img = self.background.copy()
+        d = ImageDraw.Draw(img)
+        cx = PANEL // 2
+
+        # Sticks and trails
+        trails, current = self.stick_history(i)
         for cy, trail, (px, py) in zip(STICKS_Y, trails, current):
-            reach = STICK_R - 14
             for n, (tx, ty) in enumerate(trail):
                 a = (n + 1) / (len(trail) + 1)
                 colour = tuple(int(BG[c] + (ACC[c] - BG[c]) * a * 0.6) for c in range(3))
-                x, y = cx + tx * reach, cy - ty * reach
+                x, y = cx + tx * STICK_REACH, cy - ty * STICK_REACH
                 d.ellipse([x - 3, y - 3, x + 3, y + 3], fill=colour)
-            x, y = cx + px * reach, cy - py * reach
+            x, y = cx + px * STICK_REACH, cy - py * STICK_REACH
             d.ellipse([x - 11, y - 11, x + 11, y + 11], fill=ACC, outline=FG, width=2)
 
         # Scrolling graphs
-        i0 = i - self.span
-        first = max(i0, 0)
+        window, xs = self.graph_window(i)
         for y0, _, items in GRAPHS:
-            bottom = y0 + 206
+            bottom = y0 + GRAPH_BOTTOM
             for key, colour, unit, side, decimals in items:
                 if key not in self.curves:
                     continue
@@ -296,18 +332,10 @@ class OverlayRenderer:
                 label = f"{value:.{decimals}f} {unit}" if np.isfinite(value) else "--"
                 d.text((GRAPH_X0 if side == "left" else GRAPH_X1, bottom + 8), label, font=self.f_small,
                        fill=colour, anchor="lt" if side == "left" else "rt")
-                ys = self.curves[key][first:i + 1].tolist()
-                xs = self.graph_x[first - i0:]
-                segment = []
-                for x, y in zip(xs, ys):
-                    if y != y:  # NaN marks a gap between logs
-                        if len(segment) > 1:
-                            d.line(segment, fill=colour, width=2)
-                        segment = []
-                    else:
-                        segment.append((x, y))
-                if len(segment) > 1:
-                    d.line(segment, fill=colour, width=2)
+                ys = self.curves[key][window]
+                for start, end in finite_runs(ys):
+                    if end - start > 1:
+                        d.line(list(zip(xs[start:end], ys[start:end].tolist())), fill=colour, width=2)
 
         # Right panel
         x0 = W - PANEL
@@ -329,6 +357,7 @@ class OverlayRenderer:
                             fill=ACC if m in (1, 3) else GREY)
             d.text((bx + BAR_W // 2, 885), f"{value / 1000:.0f}" if np.isfinite(value) else "-", font=self.f_small,
                    fill=FG, anchor="mt")
-        d.text((rx, 1030), f"PEAK {self.peak_rate[i]:.0f}°/s  {self.peak_g[i]:.1f}g", font=self.f_small,
-               fill=DIM, anchor="mm")
+        # The current style displays zero until the first sample.
+        peak_rate, peak_g = np.nan_to_num(self.peak_rate[i]), np.nan_to_num(self.peak_g[i])
+        d.text((rx, 1030), f"PEAK {peak_rate:.0f}°/s  {peak_g:.1f}g", font=self.f_small, fill=DIM, anchor="mm")
         return img.tobytes()

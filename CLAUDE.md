@@ -56,6 +56,7 @@ For each source, the pipeline does this:
 - Flight folders: `OverlayRenderer` (`overlay.py`, Pillow + numpy, Barlow font in `assets/`) generates raw RGB 1920×1080 frames. Python pipes them to ffmpeg's stdin, ffmpeg overlays the scaled 4:3 video, and libx264 encodes the result. The output is meant to be deterministic on a given machine.
 
 **Telemetry chain for flight folders**:
+- `overlay_osd.py` draws the optional analog OSD panels from the telemetry prepared by `overlay.py`.
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It dedupes logs (for example `btfl_all.bbl` repeats the per-flight files), and all logs must come from a single power-on.
 - `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, then a refinement step, then checks 10 s windows. The thresholds are module constants. Any doubtful sync raises `SyncError`, and no video is produced: never relax this into a silent fallback.

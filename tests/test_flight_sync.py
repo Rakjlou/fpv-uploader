@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -5,6 +7,7 @@ from fpv_uploader.chapters import build_chapters, format_chapters
 from fpv_uploader.console import format_clock
 from fpv_uploader.flightdata import Flight, throttle_lookup
 from fpv_uploader.overlay import OverlayRenderer
+from fpv_uploader.overlay_osd import roll_pitch
 from fpv_uploader.sync import ClockModel, SyncError, find_clock
 
 RATE = 800.0
@@ -87,12 +90,31 @@ def test_chapters_follow_youtube_rules(scenario) -> None:
 def test_overlay_is_deterministic_and_sized(scenario) -> None:
     flights, _ = scenario
     clock = ClockModel(drift=0.0, offset=10.0)
-    renderer = OverlayRenderer(flights, clock, duration=60.0)
+    renderer = OverlayRenderer(flights, clock, duration=60.0, style="current")
     assert renderer.n_frames == 1800
     frame = renderer.render(900)
     assert len(frame) == 1920 * 1080 * 3
     assert renderer.render(900) == frame
     assert renderer.render(0) != frame  # panels are empty before the first flight
+
+
+def test_osd_overlay_is_deterministic_and_sized(scenario) -> None:
+    flights, _ = scenario
+    clock = ClockModel(drift=0.0, offset=10.0)
+    renderer = OverlayRenderer(flights, clock, duration=60.0, style="osd")
+    current = OverlayRenderer(flights, clock, duration=60.0, style="current")
+    frame = renderer.render(900)
+    assert len(frame) == 1920 * 1080 * 3
+    assert renderer.render(0) != frame
+    assert renderer.render(900) == frame
+    assert current.render(900) != frame
+
+
+def test_osd_roll_and_pitch_signs() -> None:
+    angle = math.radians(30)
+    half_sine = math.sin(angle / 2)
+    assert roll_pitch((half_sine, 0, 0)) == pytest.approx((angle, 0))
+    assert roll_pitch((0, half_sine, 0)) == pytest.approx((0, -angle))
 
 
 def test_throttle_lookup_matches_firmware_endpoints() -> None:
