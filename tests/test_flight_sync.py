@@ -111,3 +111,14 @@ def test_window_check_drops_isolated_outlier() -> None:
     # The windows disagree because the video does not match the logs
     with pytest.raises(SyncError, match=r"10-second window\(s\) agree"):
         _check_residuals(np.array([-0.3, -0.1, 0.0, 0.12, 0.25, -0.2, 0.3, 0.06]))
+
+
+def test_window_check_measures_outliers_from_the_model() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    # Real residuals (ms) from a flight: the +52 ms window is exactly 50 ms from the +2 ms median. It must be
+    # dropped as an outlier, not kept and then fail the max check.
+    ms = [-4, 12, 2, 8, -2, 10, -2, 20, 4, -10, -20, 2, -8, -24, -16, 0, -12, -12, -8, 8,
+          -2, 2, 8, 2, 8, 52, 2, 0, 20, 0, 20, 12, 6, 6, 6, 16, 4, -4, 8, 16]
+    bias, std, worst, outliers = _check_residuals(np.array(ms) / 1000)
+    assert outliers == 1 and worst <= 0.024

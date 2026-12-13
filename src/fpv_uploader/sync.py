@@ -273,15 +273,20 @@ def _refine(logs: _Logs, t0, t1, ok, img, offset, drift, v_mid):
 def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
     """Compare windows to the model. Drop outliers, then check thresholds on the remaining windows.
 
-    Return the mean residual, standard deviation, maximum residual, and number of windows dropped."""
-    agreeing = np.abs(residuals - np.median(residuals)) <= MAX_RESIDUAL
+    Return the mean residual, standard deviation, maximum residual, and number of windows dropped.
+
+    A window agrees when it lies within MAX_RESIDUAL of the model itself, not of the median residual: with the
+    median as reference, a window 50 ms from a +2 ms median passed the filter, then failed the max check (52 ms)
+    and rejected a flight whose 39 other windows agreed within 24 ms. The kept windows therefore always meet
+    MAX_RESIDUAL; MIN_AGREEING, MAX_BIAS and MAX_RESIDUAL_STD still reject a sync that does not fit."""
+    agreeing = np.abs(residuals) <= MAX_RESIDUAL
     if agreeing.sum() < MIN_WINDOWS or agreeing.mean() < MIN_AGREEING:
         raise SyncError(
             f"Inconsistent synchronization. Only {int(agreeing.sum())} of {len(residuals)} 10-second window(s) "
             "agree. The video and blackbox logs do not appear to match.")
     kept = residuals[agreeing]
     bias, std, worst = float(kept.mean()), float(kept.std()), float(np.abs(kept).max())
-    if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD or worst > MAX_RESIDUAL:
+    if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD:
         raise SyncError(
             f"Inconsistent synchronization (mean residual {bias * 1e3:+.0f} ms, standard deviation {std * 1e3:.0f} ms, max "
             f"{worst * 1e3:.0f} ms). The video and blackbox logs do not appear to match.")
