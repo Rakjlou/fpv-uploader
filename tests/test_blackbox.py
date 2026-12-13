@@ -115,6 +115,7 @@ def test_decode_synthetic_log() -> None:
     data, fs = build_log()
     log = decode_log(data)
     assert log.ended_cleanly
+    assert not log.cut_tail
     assert log.corrupt_frames == 0
     assert len(log.main) == len(fs)
     assert list(log.column("loopIteration")) == [f["it"] for f in fs]
@@ -128,6 +129,20 @@ def test_decode_synthetic_log() -> None:
     assert list(log.column("motor[1]")) == [f["m"][1] for f in fs]
     assert set(log.column("flightModeFlags")) == {1}
     assert [e.kind for e in log.events] == [15, 255]
+
+
+@pytest.mark.parametrize("erased_bytes", [0, 128])
+def test_power_cut_drops_incomplete_final_frame(erased_bytes: int) -> None:
+    data, fs = build_log(8)
+    last_frame = p_frame(fs[-1], fs[-2], fs[-2])
+    end_events = data.rindex(b"E\x0f\x04E\xffEnd of log\x00")
+    cut = end_events - len(last_frame) + len(last_frame) // 2
+    log = decode_log(data[:cut] + b"\xff" * erased_bytes)
+
+    assert log.corrupt_frames == 0
+    assert log.cut_tail
+    assert not log.ended_cleanly
+    np.testing.assert_array_equal(log.main, decode_log(data).main[:-1])
 
 
 def test_split_and_deduplicate_files(tmp_path: Path) -> None:

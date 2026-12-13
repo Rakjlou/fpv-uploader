@@ -126,6 +126,9 @@ def _download_logs(msp: Msp, destination: Path, out: Callable[[str], None], prog
     if corrupt:
         raise FpvError(f"{corrupt} corrupt blackbox frame(s). Nothing was erased.")
     duration = sum((log.main[-1, 1] - log.main[0, 1]) / 1e6 for log in logs)
+    cut_tails = sum(log.cut_tail for log in logs)
+    if cut_tails:
+        out(f"    {cut_tails} log(s) cut by a power loss: last frame dropped")
     out(f"    {len(logs)} log(s), {duration:.0f} s of flight, decoding verified")
     return len(logs)
 

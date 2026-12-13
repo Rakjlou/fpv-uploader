@@ -62,6 +62,7 @@ class FlightLog:
     events: list[Event]
     corrupt_frames: int
     ended_cleanly: bool
+    cut_tail: bool               # An incomplete final frame was dropped
 
     def column(self, name: str) -> np.ndarray:
         if name in self.main_names:
@@ -378,6 +379,7 @@ class _Decoder:
         self.parse_headers()
         buf = self.buf
         end = len(buf)
+        written_end = len(buf.rstrip(b"\xff"))
         i_def, p_def, s_def = self.defs["I"], self.defs["P"], self.defs["S"]
         main_rows: list[list[int]] = []
         slow_rows: list[list[int]] = []
@@ -391,6 +393,7 @@ class _Decoder:
         rollover = 0
         corrupt = 0
         ended = False
+        cut_tail = False
 
         pos = self.pos
         while pos < end:
@@ -434,6 +437,11 @@ class _Decoder:
             # The log stops at "End of log", followed by erased bytes in flash
             complete = not truncated and size <= MAX_FRAME_LENGTH and (log_end or nxt is None or nxt in FRAME_MARKERS)
             if not complete:
+                # Power loss can leave a half-written frame before erased flash or the chunk end.
+                # Written bytes beyond the read position may belong to later frames.
+                if written_end <= r.pos and written_end - start <= MAX_FRAME_LENGTH:
+                    cut_tail = True
+                    break
                 valid = False
                 corrupt += 1
                 pos = start  # look for the next frame starting at the next byte
@@ -485,6 +493,7 @@ class _Decoder:
             events=events,
             corrupt_frames=corrupt,
             ended_cleanly=ended,
+            cut_tail=cut_tail,
         )
 
 
