@@ -14,7 +14,9 @@ uv run pytest -q                          # full suite (ffmpeg/ffprobe on PATH, 
 uv run pytest tests/test_pipeline.py::test_name   # single test
 uv run fpv-uploader render --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
 uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
-uv run fpv-uploader tracks sync | auth | playlists
+uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
+uv run fpv-uploader auth                  # authorize YouTube access
+uv run fpv-uploader playlists             # list YouTube playlists
 uv run fpv-uploader tui                   # open the interactive menu
 uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
 uv run python scripts/tui_screenshots.py  # regenerate the README's TUI screenshots in docs/
@@ -70,7 +72,7 @@ For each source, the pipeline does this:
 
 ## Working method
 
-**Claude (Opus) supervises, Codex writes the code.** All code, including tests and fixes found in review, is written by Codex, not by Claude. Claude scopes each change and writes the brief for Codex. When Codex is done, Claude reads its diff, runs the tests and checks the result against the real use case. If something is wrong, Claude sends it back to Codex with a precise correction brief instead of editing the code itself. Claude does not accept a change it has not reviewed.
+**Claude (Opus) supervises, Codex writes the code.** Codex writes code changes, including tests and fixes found in review. The exception is an edit Claude can finish in a handful of tool calls (a typo, a one-line fix, a constant): Claude makes it directly, then runs the tests. For everything else, Claude scopes the change and writes the brief for Codex. When Codex is done, Claude reads its diff, runs the tests and checks the result against the real use case. If something is wrong, Claude sends it back to Codex with a precise correction brief instead of editing the code itself. Claude does not accept a change it has not reviewed.
 
 To call Codex, write the brief to a file in the scratchpad, then run it non-interactively from the repo root:
 
