@@ -53,10 +53,10 @@ For each source, the pipeline does this:
 
 **Two render paths in `render.py`**:
 - Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.
-- Flight folders: `OverlayRenderer` (`overlay.py`, Pillow + numpy, Barlow font in `assets/`) generates raw RGB 1920×1080 frames. Python pipes them to ffmpeg's stdin, ffmpeg overlays the scaled 4:3 video, and libx264 encodes the result. The output is meant to be deterministic on a given machine.
+- Flight folders: `OverlayRenderer` (`overlay.py`, Pillow + numpy, Barlow font in `assets/`) generates raw frames and Python pipes them to ffmpeg's stdin. With the `current` style, the frames are opaque RGB 1920×1080 and ffmpeg overlays the scaled 4:3 video on them. With the `osd` style, the frames are only the two side panels in premultiplied RGBA. ffmpeg composites them over a blurred black-and-white mirror of the video edges (`overlay=alpha=premultiplied:format=rgb`, which skips pixels with alpha 0, so the panels never use alpha 0) and stacks the video in the middle. libx264 encodes the result. The output is meant to be deterministic on a given machine.
 
 **Telemetry chain for flight folders**:
-- `overlay_osd.py` draws the optional analog OSD panels from the telemetry prepared by `overlay.py`.
+- `overlay_osd.py` draws the analog OSD panels from the telemetry prepared by `overlay.py`: pixel glyphs, a pulsing red REC light on the camera of the two attitude views, analog damage and a rolling dark band, all seeded by the frame index.
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It dedupes logs (for example `btfl_all.bbl` repeats the per-flight files), and all logs must come from a single power-on.
 - `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, then a refinement step, then checks 10 s windows. The thresholds are module constants. Any doubtful sync raises `SyncError`, and no video is produced: never relax this into a silent fallback.

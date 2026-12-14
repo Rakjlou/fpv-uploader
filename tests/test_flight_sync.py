@@ -4,10 +4,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from fpv_uploader import overlay_osd
 from fpv_uploader.chapters import build_chapters, format_chapters
 from fpv_uploader.console import format_clock
 from fpv_uploader.flightdata import Flight, throttle_lookup
-from fpv_uploader.overlay import OverlayRenderer
+from fpv_uploader.overlay import H, PANEL, OverlayRenderer
 from fpv_uploader.overlay_osd import roll_pitch
 from fpv_uploader.sync import ClockModel, SyncError, find_clock
 
@@ -206,16 +207,45 @@ def test_overlay_is_deterministic_and_sized(scenario) -> None:
     assert renderer.render(0) != frame  # panels are empty before the first flight
 
 
+def _osd_panels(renderer: OverlayRenderer, k: int) -> np.ndarray:
+    return np.frombuffer(renderer.render(k), dtype=np.uint8).reshape(H, 2 * PANEL, 4)
+
+
 def test_osd_overlay_is_deterministic_and_sized(scenario) -> None:
     flights, _ = scenario
-    clock = ClockModel(drift=0.0, offset=10.0)
-    renderer = OverlayRenderer(flights, clock, duration=60.0, style="osd")
-    current = OverlayRenderer(flights, clock, duration=60.0, style="current")
+    renderer = OverlayRenderer(flights, ClockModel(drift=0.0, offset=10.0), duration=60.0, style="osd")
     frame = renderer.render(900)
-    assert len(frame) == 1920 * 1080 * 3
+    assert len(frame) == H * 2 * PANEL * 4
     assert renderer.render(0) != frame
     assert renderer.render(900) == frame
-    assert current.render(900) != frame
+    # ffmpeg's premultiplied overlay skips alpha 0, which would drop the additive light and noise.
+    assert np.all(_osd_panels(renderer, 900)[..., 3] >= 1)
+
+
+def test_osd_rec_light_is_red_on_the_attitude_views_only(scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    flights, _ = scenario
+    renderer = OverlayRenderer(flights, ClockModel(drift=0.0, offset=10.0), duration=60.0, style="osd")
+    k = overlay_osd.REC_PERIOD_FRAMES * 15 + overlay_osd.REC_PERIOD_FRAMES // 2  # Pulse peak.
+    lit = _osd_panels(renderer, k).astype(np.int16)
+    monkeypatch.setattr(overlay_osd, "REC_SPRITE", np.zeros_like(overlay_osd.REC_SPRITE))
+    added = lit - _osd_panels(renderer, k)
+
+    assert not added[:, :PANEL].any()  # Nothing on the left panel.
+    assert added[..., 0].sum() > 3 * added[..., 1].sum()
+    rows = np.nonzero(added[..., 0] > 100)[0]
+    between_views = (overlay_osd.REAR_Y + overlay_osd.SIDE_Y) / 2
+    assert (rows < between_views).any() and (rows > between_views).any()  # Rear and side views.
+    assert rows.max() < overlay_osd.ANGLE_Y  # Not on the motors top view.
+
+
+def test_osd_rec_pulse_and_row_gain() -> None:
+    assert overlay_osd._rec_level(0) == pytest.approx(overlay_osd.REC_MIN)
+    assert overlay_osd._rec_level(overlay_osd.REC_PERIOD_FRAMES // 2) == pytest.approx(overlay_osd.REC_MAX)
+    # Halfway through a pass, the band's center is on the middle (even) row.
+    gain = overlay_osd._row_gain(overlay_osd.BAND_PERIOD_FRAMES // 2)
+    assert gain.dtype == np.float32
+    assert gain[0] == 1 and gain[1] == pytest.approx(overlay_osd.SCANLINE_GAIN)
+    assert gain[H // 2] == pytest.approx(1 - overlay_osd.BAND_DEPTH)
 
 
 def test_osd_roll_and_pitch_signs() -> None:

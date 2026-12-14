@@ -1,13 +1,31 @@
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from fpv_uploader.config import Config
 from fpv_uploader.media import count_video_packets, media_duration, probe
-from fpv_uploader.render import RenderError, build_command, build_filtergraph, render_video
+from fpv_uploader.overlay import H, PANEL, OverlayRenderer
+from fpv_uploader.render import (
+    AMBIENT_FILTER, RenderError, build_command, build_filtergraph, build_overlay_command, render_video,
+)
 from fpv_uploader.tracks import Track
+
+
+@dataclass
+class PanelFrames:
+    size = OverlayRenderer.size
+    video_box = OverlayRenderer.video_box
+
+    ambient: bool = False
+    fps: int = 30
+    n_frames: int = 0
+    frame: bytes = b""
+
+    def render(self, k: int) -> bytes:
+        return self.frame
 
 
 @pytest.mark.parametrize(
@@ -55,6 +73,41 @@ def test_build_command() -> None:
     ]
 
 
+def test_build_overlay_command_with_opaque_canvas() -> None:
+    ffmpeg = Path("ffmpeg.exe")
+    source = Path("test video.avi")
+    track = Path("test track.mp3")
+    output = Path("test video.mov.part")
+    cfg = Config(audio_bitrate="160k")
+
+    assert build_overlay_command(ffmpeg, source, [track], 40, cfg, output, PanelFrames()) == [
+        str(ffmpeg), "-nostdin", "-hide_banner", "-y",
+        "-i", str(source), "-i", str(track),
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1920x1080", "-r", "30", "-i", "-",
+        "-filter_complex",
+        "[0:v]fps=30,scale=1440:1080:flags=lanczos,setsar=1[scaled];"
+        "[2:v][scaled]overlay=240:0:shortest=1,format=yuv420p[vout];"
+        "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a1];"
+        "[a1]atrim=duration=40.000000,afade=t=out:st=37.000000:d=3.000000[aout]",
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+        "-t", "40.000000", "-f", "mov", str(output),
+    ]
+
+
+def test_build_overlay_command_with_ambient_panels() -> None:
+    command = build_overlay_command(
+        Path("ffmpeg.exe"), Path("test video.avi"), [Path("test track.mp3")], 40, Config(),
+        Path("test video.mov.part"), PanelFrames(ambient=True),
+    )
+    pipe = command.index("-pix_fmt")
+    assert command[pipe:pipe + 4] == ["-pix_fmt", "rgba", "-s", "480x1080"]
+    graph = command[command.index("-filter_complex") + 1]
+    assert graph.count("overlay=alpha=premultiplied:format=rgb") == 1
+    assert graph.count(AMBIENT_FILTER) == 2
+
+
 def test_render_video(
     ffmpeg_binaries: tuple[Path, Path], sample_video: Path, sample_tracks: tuple[Path, list[Track]], cfg: Config
 ) -> None:
@@ -87,6 +140,22 @@ def test_render_video(
     fade_start = duration - min(cfg.fade_out_seconds, duration / 2)
     for start in re.findall(r"silence_start:\s*(\S+)", result.stderr):
         assert float(start) >= fade_start, result.stderr
+
+
+def test_render_video_with_ambient_panels(
+    ffmpeg_binaries: tuple[Path, Path], sample_video: Path, sample_tracks: tuple[Path, list[Track]], cfg: Config
+) -> None:
+    ffmpeg, ffprobe = ffmpeg_binaries
+    _, tracks = sample_tracks
+    # A low frame rate keeps the 40-second sample cheap to encode at full resolution.
+    frame = bytes((64, 16, 8, 128)) * (2 * PANEL * H)
+    duration = media_duration(probe(ffprobe, sample_video))
+    panels = PanelFrames(ambient=True, fps=1, n_frames=round(duration), frame=frame)
+    output = render_video(ffmpeg, ffprobe, sample_video, [*tracks, tracks[0]], cfg, overlay=panels)
+
+    video = next(stream for stream in probe(ffprobe, output)["streams"] if stream["codec_type"] == "video")
+    assert video["codec_name"] == "h264"
+    assert (video["width"], video["height"]) == (1920, 1080)
 
 
 def test_ffmpeg_failure_removes_partial_output(

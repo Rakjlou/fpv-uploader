@@ -223,6 +223,7 @@ class OverlayRenderer:
         self.span = span
         self.graph_x = (GRAPH_X0 + np.arange(span + 1) / span * (GRAPH_X1 - GRAPH_X0)).tolist()
 
+        self.ambient = style == "osd"
         if style == "current":
             self.f_lbl = ImageFont.truetype(str(FONT_PATH), 18)
             self.f_val = ImageFont.truetype(str(FONT_PATH), 30)
@@ -233,8 +234,8 @@ class OverlayRenderer:
             from .overlay_osd import render_panels
 
             self._render_osd = render_panels
-            # Only the panels are rewritten. The video area stays black.
-            self._osd_buffer = np.zeros((H, W, 3), dtype=np.uint8)
+            # Reused output buffer: both side panels, premultiplied RGBA.
+            self._osd_buffer = np.empty((H, 2 * PANEL, 4), dtype=np.uint8)
 
     def covered_frames(self) -> int:
         return int(self.covered[TRAIL:].sum())

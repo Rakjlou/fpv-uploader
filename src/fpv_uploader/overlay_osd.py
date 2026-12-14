@@ -1,10 +1,11 @@
-"""Draw Betaflight-style telemetry on a transparent 960 × 540 layer.
+"""Draw Betaflight-style telemetry as premultiplied RGBA side panels.
 
 The pixel font, seven-segment digits and wireframes use hard-edged pixels.
-Build a black outline from all strokes, then composite all fills over it so
-adjacent strokes stay visible. Double the result with nearest-neighbor
-scaling, then apply analog damage to the panels. The video frame index seeds
-the noise and sync jitter so frames are reproducible in any render order.
+Draw at half resolution and outline all strokes together so adjacent strokes
+stay visible. At full resolution, add the pulsing camera REC lights and apply
+analog damage, including a rolling hum band. FFmpeg composites the panels over
+dark, blurred mirrors of the video edges. The video frame index drives the
+pulse and band and seeds the noise and jitter.
 """
 
 import math
@@ -65,6 +66,16 @@ FAR_DEPTH = 0.15  # Model units from the camera plane through the origin.
 HORIZON_DASHES = 12
 HORIZON_STEP_PX, HORIZON_DASH_PX = 18, 9
 
+REC_Z_OFFSET = 0.03  # Model units above the center of the camera's back face.
+REC_POINT = (CAMERA_BOX[0], 0.0, (CAMERA_BOX[4] + CAMERA_BOX[5]) / 2 + REC_Z_OFFSET)
+REC_PAD_RADIUS = 1  # Layer pixels on each side of the center pixel.
+REC_CORE = (255, 150, 130)
+REC_RED = (255, 30, 20)
+REC_HALO_SIGMA_PX = 6  # Full-resolution pixels.
+REC_HALO_RADIUS_PX = 3 * REC_HALO_SIGMA_PX
+REC_MIN, REC_MAX = 0.15, 0.85  # Light intensity at the pulse trough and peak.
+REC_PERIOD_FRAMES = 60
+
 TOP_SCALE_PX = 108  # Pixels per model unit.
 RING_WIDTH_PX = 10
 RING_DOTS = 32
@@ -77,6 +88,9 @@ RPM_PER_DISPLAY_UNIT = 1000
 SMEAR_WEIGHTS = (0.55, 0.30, 0.15)  # Weights for pixels 0, 1, and 2 places to the left.
 RED_SHIFT_PX, BLUE_SHIFT_PX = 2, -1
 SCANLINE_GAIN = 0.8
+BAND_DEPTH = 0.15  # Maximum darkening at the hum band's center.
+BAND_PX = 360  # Full height of the hum band in output pixels.
+BAND_PERIOD_FRAMES = 150  # One pass from above the top to below the bottom.
 NOISE_SIGMA = 7.0  # In 8-bit intensity levels.
 JITTER_ROWS = 40  # Per frame.
 JITTER_SHIFT_PX = 2
@@ -145,6 +159,7 @@ class OsdLayer:
     def __init__(self):
         self.fills = Image.new("RGBA", (W // SCALE, H // SCALE))
         self.draw = ImageDraw.Draw(self.fills)
+        self.rec_lights: list[tuple[int, int]] = []  # Canvas pixels of each REC core's center.
 
     def line(self, points, fill=WHITE):
         self.draw.line([(int(x / SCALE), int(y / SCALE)) for x, y in points], fill=fill)
@@ -208,18 +223,35 @@ class OsdLayer:
                     self.draw.rectangle(rect, fill=fill)
             px += cw + DIGIT_GAP
 
-    def flush(self, x: int) -> np.ndarray:
+    def rec_light(self, x, y):
+        """Draw the black LED housing on the layer grid and remember where its light goes."""
+        lx, ly = int(x / SCALE), int(y / SCALE)
+        r = REC_PAD_RADIUS
+        self.draw.rectangle((lx - r, ly - r, lx + r, ly + r), fill=(0, 0, 0, 255))
+        # The core covers an even number of pixels, so its center lies on a pixel corner.
+        self.rec_lights.append((lx * SCALE + SCALE // 2, ly * SCALE + SCALE // 2))
+
+    def flush(self, x: int) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
+        """Return the full-resolution mono panel, its binary coverage mask, and the top-left corners of the
+        REC sprites in panel pixels."""
         # The video area is empty, so only rasterize the part that will be composited.
         fills = self.fills.crop((x // SCALE, 0, (x + PANEL) // SCALE, H // SCALE))
         # A one-pixel dilation treats corners, text and overlapping strokes alike.
         alpha = fills.getchannel("A")
+        coverage = alpha.filter(ImageFilter.MaxFilter(3)).point([0] + [255] * 255)
         layer = Image.new("RGBA", fills.size)
-        layer.putalpha(alpha.filter(ImageFilter.MaxFilter(3)).point([0] + [255] * 255))
+        layer.putalpha(coverage)
         layer.alpha_composite(fills)
         # Mask the grey channel at layer resolution. Nearest-neighbor scaling just duplicates those pixels.
         panel = Image.new("L", layer.size)
-        panel.paste(layer.getchannel("G"), mask=layer.getchannel("A"))
-        return np.asarray(panel).repeat(SCALE, axis=0).repeat(SCALE, axis=1)
+        panel.paste(layer.getchannel("G"), mask=coverage)
+        corners = [(cx - x - REC_HALO_RADIUS_PX, cy - REC_HALO_RADIUS_PX) for cx, cy in self.rec_lights
+                   if -REC_SPRITE.shape[2] < cx - x - REC_HALO_RADIUS_PX < PANEL]
+        return _upscale(panel), _upscale(coverage), corners
+
+
+def _upscale(image: Image.Image) -> np.ndarray:
+    return np.asarray(image).repeat(SCALE, axis=0).repeat(SCALE, axis=1)
 
 
 def _draw_sticks(osd: OsdLayer, renderer: OverlayRenderer, i: int):
@@ -326,18 +358,22 @@ def roll_pitch(quat) -> tuple[float, float]:
     return roll, -nose_down
 
 
+def _project_view(vertices, rotation, cx, cy, *, rear):
+    x, y, z = np.moveaxis(np.asarray(vertices) @ rotation.T, -1, 0)
+    horizontal, forward = (-y, x) if rear else (x, y)
+    ce, se = math.cos(EL), math.sin(EL)
+    depth, up = forward * ce - z * se, z * ce + forward * se
+    scale = VIEW_SCALE_PX / (1 + PERSPECTIVE * depth)
+    return np.stack((cx + horizontal * scale, cy - up * scale), axis=-1), depth
+
+
 def _draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
     c, s = math.cos(angle), math.sin(angle)
     if rear:
         rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
     else:
         rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-    x, y, z = (WIRE_EDGES @ rotation.T).transpose(2, 0, 1)
-    horizontal, forward = (-y, x) if rear else (x, y)
-    ce, se = math.cos(EL), math.sin(EL)
-    depth, up = forward * ce - z * se, z * ce + forward * se
-    scale = VIEW_SCALE_PX / (1 + PERSPECTIVE * depth)
-    points = np.stack((cx + horizontal * scale, cy - up * scale), axis=-1)
+    points, depth = _project_view(WIRE_EDGES, rotation, cx, cy, rear=rear)
 
     # Keep the horizon fixed and draw nearer edges last so the two views read as wireframes.
     start = cx - (HORIZON_DASHES * HORIZON_STEP_PX - HORIZON_STEP_PX + HORIZON_DASH_PX) // 2
@@ -347,6 +383,9 @@ def _draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
     mid = depth.mean(1)
     for edge in np.argsort(-mid):
         osd.line(points[edge], GREY if mid[edge] > FAR_DEPTH else WHITE)
+
+    (px, py), _ = _project_view(REC_POINT, rotation, cx, cy, rear=rear)
+    osd.rec_light(px, py)
 
 
 def _draw_attitude(osd: OsdLayer, renderer: OverlayRenderer, i: int, cx: int):
@@ -427,28 +466,85 @@ def _draw_motors(osd: OsdLayer, rpm: np.ndarray, cx: int):
     osd.text(cx, RPM_CAPTION_Y, "RPM X1000", fill=GREY)
 
 
-def _analog_damage(panel: np.ndarray, rng: np.random.Generator, rows, shifts) -> np.ndarray:
-    # The source is monochrome. Smear one channel, then offset red and blue inside the panel.
+def _smear(panel: np.ndarray) -> np.ndarray:
+    """Blur each row toward the right, like a slow analog luminance response."""
     signal = np.asarray(panel, dtype=np.float32)
     smear = signal * SMEAR_WEIGHTS[0]
     for shift, weight in enumerate(SMEAR_WEIGHTS[1:], 1):
         smear[:, shift:] += weight * signal[:, :-shift]
-    # Keep channels contiguous and broadcast the same noise across all three.
-    rgb = np.zeros((3, *smear.shape), dtype=np.float32)
+    return smear
+
+
+def _rec_sprite() -> np.ndarray:
+    """Return the REC light at full intensity, channel-first and already smeared (the smear is linear)."""
+    radius = REC_HALO_RADIUS_PX
+    offset = np.arange(-radius, radius, dtype=np.float32) + 0.5
+    distance_squared = offset[:, None] ** 2 + offset ** 2
+    halo = np.exp(-distance_squared / (2 * REC_HALO_SIGMA_PX ** 2))
+    halo /= halo.max()
+    sprite = halo[..., None] * np.asarray(REC_RED, dtype=np.float32)
+    half_core = (2 * REC_PAD_RADIUS + 1) * SCALE // 2
+    core = slice(radius - half_core, radius + half_core)
+    sprite[core, core] += REC_CORE
+    # Pad on the right so the smear can spill out of the halo square.
+    sprite = np.pad(sprite, ((0, 0), (0, len(SMEAR_WEIGHTS) - 1), (0, 0)))
+    return np.ascontiguousarray(_smear(sprite).transpose(2, 0, 1))
+
+
+REC_SPRITE = _rec_sprite()
+
+
+def _rec_level(k: int) -> float:
+    """Breathing pulse of the REC light, from the video frame index only."""
+    return REC_MIN + (REC_MAX - REC_MIN) * (0.5 - 0.5 * math.cos(math.tau * k / REC_PERIOD_FRAMES))
+
+
+def _row_gain(k: int) -> np.ndarray:
+    """Per-row gain: scanlines on odd rows, times a soft dark hum band rolling down from the frame index."""
+    half_height = BAND_PX / 2
+    center = (k % BAND_PERIOD_FRAMES) / BAND_PERIOD_FRAMES * (H + BAND_PX) - half_height
+    distance = np.abs(np.arange(H, dtype=np.float32) - center) / half_height
+    gain = np.where(distance < 1, 1 - BAND_DEPTH * (0.5 + 0.5 * np.cos(np.pi * distance)), 1).astype(np.float32)
+    gain[1::2] *= SCANLINE_GAIN
+    return gain
+
+
+def _analog_damage(
+    panel: np.ndarray, coverage: np.ndarray, lights: list[tuple[int, int]], sprite: np.ndarray,
+    rng: np.random.Generator, rows, shifts, row_gain: np.ndarray,
+) -> np.ndarray:
+    """Return the damaged panel as channel-first float RGBA, premultiplied, ready to cast to uint8."""
+    smear = _smear(panel)
+    # Keep channels contiguous and smear coverage independently of the color shifts.
+    rgba = np.zeros((4, *smear.shape), dtype=np.float32)
+    rgb, alpha = rgba[:3], rgba[3]
+    alpha[:] = _smear(coverage)
     rgb[0, :, RED_SHIFT_PX:] = smear[:, :-RED_SHIFT_PX]
     rgb[1] = smear
     rgb[2, :, :BLUE_SHIFT_PX] = smear[:, -BLUE_SHIFT_PX:]
-    rgb[:, 1::2] *= SCANLINE_GAIN
+    # Add the REC light after the color shifts so it stays red, clipped to the panel.
+    for left, top in lights:
+        x0, x1 = max(0, left), min(PANEL, left + sprite.shape[2])
+        y0, y1 = max(0, top), min(H, top + sprite.shape[1])
+        rgb[:, y0:y1, x0:x1] += sprite[:, y0 - top:y1 - top, x0 - left:x1 - left]
+
+    # Darken the emitted light and, through alpha, the background visible behind the panel alike.
+    gain = row_gain[:, None]
+    rgb *= gain
+    alpha[:] = 255 - gain * (255 - alpha)
     noise = rng.standard_normal(smear.shape, dtype=np.float32)
     noise *= NOISE_SIGMA
     rgb += noise
     for row, shift in zip(rows, shifts):
-        rgb[:, row] = np.roll(rgb[:, row], shift, axis=1)
+        rgba[:, row] = np.roll(rgba[:, row], shift, axis=1)
     np.clip(rgb, 0, 255, out=rgb)
-    return rgb.astype(np.uint8).transpose(1, 2, 0)
+    # FFmpeg's overlay skips pixels with alpha 0, which would drop the additive light and noise there.
+    np.clip(alpha, 1, 255, out=alpha)
+    return rgba.transpose(1, 2, 0)
 
 
 def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
+    """Return premultiplied RGBA bytes with the left and right panels side by side."""
     osd = OsdLayer()
     _draw_sticks(osd, renderer, i)
     _draw_graphs(osd, renderer, i)
@@ -457,9 +553,13 @@ def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
     _draw_values(osd, renderer, i, cx)
     _draw_motors(osd, renderer.data["rpm"][i], cx)
 
-    rng = np.random.default_rng(i - TRAIL)
+    k = i - TRAIL
+    row_gain = _row_gain(k)
+    sprite = _rec_level(k) * REC_SPRITE
+    rng = np.random.default_rng(k)
     rows = rng.choice(H, JITTER_ROWS, replace=False)
     shifts = rng.integers(-JITTER_SHIFT_PX, JITTER_SHIFT_PX + 1, JITTER_ROWS)
-    for x in (0, W - PANEL):
-        buf[:, x:x + PANEL] = _analog_damage(osd.flush(x), rng, rows, shifts)
+    for n, x in enumerate((0, W - PANEL)):
+        # Assigning the clipped floats truncates them like astype(np.uint8), without an intermediate array.
+        buf[:, n * PANEL:(n + 1) * PANEL] = _analog_damage(*osd.flush(x), sprite, rng, rows, shifts, row_gain)
     return buf.tobytes()

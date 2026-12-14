@@ -11,17 +11,33 @@ from .errors import FpvError
 from .media import count_video_packets, media_duration, probe
 from .tracks import Track
 
+# Ambient backdrop of the osd panels: the mirrored video edges, blurred, black and white and dark.
+AMBIENT_BLUR_PX = 28  # Gaussian sigma in output pixels.
+AMBIENT_GAIN = 0.16  # Brightness factor.
+LUMA = (0.299, 0.587, 0.114)  # Rec.601 luma weights for RGB.
+# gblur does not take packed RGB, so blur first, then mix every channel to gain x luma in one 3x3 matrix.
+AMBIENT_FILTER = f"gblur=sigma={AMBIENT_BLUR_PX},format=rgb24,colorchannelmixer=" + ":".join(
+    f"{out}{channel}={AMBIENT_GAIN * weight:.5f}" for out in "rgb" for channel, weight in zip("rgb", LUMA)
+)
+
+
 class RenderError(FpvError):
     """Rendering or verification of the rendered file failed."""
 
 
 class FrameSource(Protocol):
-    """Raw RGB frames for the panels and canvas geometry (see overlay.OverlayRenderer)."""
+    """Raw overlay frames and canvas geometry (see overlay.OverlayRenderer).
+
+    Without ambient, each frame is opaque RGB covering the whole canvas. With ambient, each frame is the two
+    side panels side by side (2 * video_box[0] wide), premultiplied RGBA with alpha >= 1, composited over a
+    dark, blurred, black-and-white mirror of the video edges.
+    """
 
     n_frames: int
     fps: int
     size: tuple[int, int]        # full canvas
     video_box: tuple[int, int, int]  # x position, width, and height of the video on the canvas
+    ambient: bool
 
     def render(self, k: int) -> bytes: ...
 
@@ -87,14 +103,31 @@ def build_overlay_command(
     for path in track_paths:
         command.extend(["-i", str(path)])
     pipe_index = len(track_paths) + 1
+    scaled = f"[0:v]fps={frames.fps},scale={video_w}:{video_h}:flags=lanczos,setsar=1"
+    if not frames.ambient:
+        pixel_format = "rgb24"
+        pipe_width = width
+        video = f"{scaled}[scaled];[{pipe_index}:v][scaled]overlay={x}:0:shortest=1,format=yuv420p[vout]"
+    else:
+        pixel_format = "rgba"
+        pipe_width = 2 * x
+        # Blur each edge strip on its own so the two never bleed into each other, then blend both panels at once.
+        # Verified on ffmpeg 7.0 with a 4x4 RGBA test: the premultiplied blend with format=rgb computes exactly
+        # top + bottom * (1 - alpha/255), while format=gbrp and yuv444 gave wrong values.
+        # The middle video never goes through the RGB blend, only through the final stack.
+        video = (
+            f"{scaled},split=3[mid][l0][r0];"
+            f"[l0]crop={x}:{height}:0:0,hflip,{AMBIENT_FILTER}[lb];"
+            f"[r0]crop={x}:{height}:{video_w - x}:0,hflip,{AMBIENT_FILTER}[rb];"
+            f"[lb][rb]hstack[backdrop];"
+            f"[backdrop][{pipe_index}:v]overlay=alpha=premultiplied:format=rgb:shortest=1,format=yuv420p,split[p1][p2];"
+            f"[p1]crop={x}:{height}:0:0[L];[p2]crop={x}:{height}:{x}:0[R];"
+            "[mid]format=yuv420p[M];[L][M][R]hstack=inputs=3:shortest=1[vout]"
+        )
     command.extend([
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(frames.fps), "-i", "-",
+        "-f", "rawvideo", "-pix_fmt", pixel_format, "-s", f"{pipe_width}x{height}", "-r", str(frames.fps), "-i", "-",
     ])
     audio = build_filtergraph(len(track_paths), duration, cfg.crossfade_seconds, cfg.fade_out_seconds)
-    video = (
-        f"[0:v]fps={frames.fps},scale={video_w}:{video_h}:flags=lanczos,setsar=1[scaled];"
-        f"[{pipe_index}:v][scaled]overlay={x}:0:shortest=1,format=yuv420p[vout]"
-    )
     command.extend([
         "-filter_complex", f"{video};{audio}",
         "-map", "[vout]", "-map", "[aout]",

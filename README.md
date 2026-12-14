@@ -98,6 +98,8 @@ The right side shows ATTITUDE (the drone from behind and from the side), ROLL, P
 ROTATION and G-FORCE also show their peak value in small grey digits.
 
 By default (`overlay_style: osd`), the panels look like an analog Betaflight on-screen display.
+The panel background is a dark, blurred, black-and-white mirror of the video edges. A slow dark band moves down the panels, as on an old screen.
+A red light pulses on the camera of the drone in the two ATTITUDE views to show that the camera records.
 Set `overlay_style: current` for the previous flat panels with a 3D drone.
 
 The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
