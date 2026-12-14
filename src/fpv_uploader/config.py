@@ -1,6 +1,10 @@
+"""Load settings and validate the metadata templates used for each flight."""
+
 import re
+import textwrap
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from string import Formatter
 from typing import Protocol, get_type_hints
@@ -8,8 +12,11 @@ from typing import Protocol, get_type_hints
 import yaml
 
 from .errors import FpvError
+from .osd_font import FONT
 
 OVERLAY_STYLES = ("current", "osd")
+TITLE_LINE_CHARS = 10
+TITLE_MAX_LINES = 2
 
 
 class ConfigError(FpvError):
@@ -28,6 +35,7 @@ class Config:
 
     start_index: int = 25  # First flight number when the playlist and local state have no numbered videos.
     title_template: str = "Air75II - Flight #{n}"
+    thumbnail_title: str = "Tiny Whoop Sessions"
     description_template: str = "Music:\n{tracklist}\n"
     tracklist_line: str = "- {title} — {artist}"
     chapters_heading: str = "Chapters:"
@@ -96,6 +104,31 @@ def _format_template(template: str, name: str, **values: str | int) -> str:
         raise ConfigError(f"Invalid template for {name}: {exc}") from exc
 
 
+def title_lines(cfg: Config) -> list[str]:
+    title = cfg.thumbnail_title.upper()
+    for char in title:
+        if char not in FONT:
+            raise ConfigError(f"thumbnail_title contains a character the OSD font cannot draw: {char!r}.")
+    lines = textwrap.wrap(title, width=TITLE_LINE_CHARS, break_long_words=False, break_on_hyphens=False)
+    if len(lines) > TITLE_MAX_LINES or any(len(line) > TITLE_LINE_CHARS for line in lines):
+        raise ConfigError(
+            f"thumbnail_title must fit in {TITLE_MAX_LINES} lines of up to "
+            f"{TITLE_LINE_CHARS} characters each, with whole words."
+        )
+    return lines
+
+
+def parse_aspect(aspect: str) -> Fraction:
+    try:
+        if re.fullmatch(r"[0-9]+:[0-9]+", aspect):
+            ratio = Fraction(aspect.replace(":", "/"))
+            if ratio > 0:
+                return ratio
+    except (ValueError, ZeroDivisionError):
+        pass
+    raise ConfigError(f"aspect must be a positive W:H ratio, got {aspect!r}.")
+
+
 def load_config(path: Path) -> Config:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -131,8 +164,10 @@ def load_config(path: Path) -> Config:
         raise ConfigError("fade_out_seconds must be at least 0.")
     if cfg.start_index < 1:
         raise ConfigError("start_index must be at least 1.")
+    parse_aspect(cfg.aspect)
 
     _format_template(cfg.title_template, "title_template", n=cfg.start_index)
+    title_lines(cfg)
     _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="", chapters="")
     _format_template(cfg.tracklist_line, "tracklist_line", title="", artist="")
     _format_template(cfg.chapter_template, "chapter_template", k=1)

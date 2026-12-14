@@ -34,6 +34,8 @@ RENDER_OUTPUT = """Render only: flight numbers are provisional and use only loca
   - Tiburtina — Schwartzy
   - Sizzr — Schwartzy
   - Tiburtina — Schwartzy
+Rendered video: output\\flight_PICT0002.mov
+Thumbnail: output\\flight_PICT0002.jpg
 Rendered 1 video(s) to output. Nothing was uploaded.
 """
 

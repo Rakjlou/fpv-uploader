@@ -1,4 +1,5 @@
-import math
+"""Render flights and save each YouTube step before moving the original media."""
+
 import random
 import shutil
 from collections.abc import Callable, Iterable
@@ -6,11 +7,10 @@ from datetime import datetime
 from pathlib import Path
 
 from . import youtube
-from .chapters import build_chapters, format_chapters
 from .config import Config, parse_title_number, render_chapter_title, render_description, render_title
 from .console import ProgressFn, format_clock
 from .errors import FpvError
-from .media import is_hidden, media_duration, probe, resolve_binaries
+from .media import is_hidden, resolve_binaries, video_duration
 from .render import render_video
 from .soundtrack import pick
 from .sources import Source, discover, output_name
@@ -18,17 +18,6 @@ from .state import State, VideoRecord, file_sha256, load_state, save_state
 from .tracks import load_tracks, validate_tracks
 
 ProgressFactory = Callable[[str, str], ProgressFn]
-
-
-def _video_duration(ffprobe: Path, source: Path) -> float:
-    info = probe(ffprobe, source, show_entries="format=duration")
-    try:
-        duration = media_duration(info)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise FpvError(f"Source duration is unavailable for {source}.") from exc
-    if not math.isfinite(duration) or duration <= 0:
-        raise FpvError(f"Invalid source duration for {source}.")
-    return duration
 
 
 def _save_state(path: Path, state: State) -> None:
@@ -46,6 +35,10 @@ def _free_destination(directory: Path, name: str) -> Path:
         destination = directory / f"{stem} ({number}){suffix}"
         number += 1
     return destination
+
+
+def _thumbnail_path(rendered: Path) -> Path:
+    return rendered.with_suffix(".jpg")
 
 
 def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) -> None:
@@ -71,16 +64,18 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
         raise FpvError(f"Cannot move {folder or source} to {done_dir}: {exc}") from exc
 
     if rendered is not None:
-        try:
-            rendered.unlink(missing_ok=True)
-        except OSError as exc:
-            raise FpvError(f"Cannot delete rendered video {rendered}: {exc}") from exc
+        for path in (rendered, _thumbnail_path(rendered)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise FpvError(f"Cannot delete output file {path}: {exc}") from exc
 
 
 def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: float, cfg: Config,
                      out: Callable[[str], None], progress: ProgressFactory | None):
     """Decode the logs, synchronize the video, and prepare the telemetry panels and chapters."""
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
+    from .chapters import build_chapters, format_chapters
     from .flightdata import load_flights
     from .overlay import FPS, OverlayRenderer
     from .sync import compute_flow, find_clock, video_frame_times
@@ -166,7 +161,7 @@ def run(
     rng = random.Random() if rng is None else rng
     privacy = "unlisted" if unlisted else "public"
     uploaded: list[VideoRecord] = []
-    skipped: list[str] = []
+    rendered_count = 0
     already_done: list[str] = []
     for number, item in enumerate(videos, start=1):
         source = item.video
@@ -177,21 +172,23 @@ def run(
 
         label = f"[{number}/{len(videos)}] {item.relative}"
         record = state.videos.get(digest)
+        duration = None
         if record is not None:
-            if record.playlist_item_id:
+            rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
+            if record.thumbnail_set and record.playlist_item_id:
                 out(f"{label} → already processed")
                 if client is not None:
-                    _finish_video(item, cfg.done_dir)
+                    _finish_video(item, cfg.done_dir, rendered)
                 already_done.append(item.relative)
                 continue
+            pending = "playlist addition" if record.thumbnail_set else "thumbnail"
             if client is None:
-                out(f"{label} → playlist addition pending")
-                skipped.append(item.relative)
+                out(f"{label} → {pending} pending")
                 continue
-            out(f"{label} → resuming playlist addition for {record.title}")
-            rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
+            out(f"{label} → resuming {pending} for {record.title}")
+            index = record.index
         else:
-            duration = _video_duration(ffprobe, source)
+            duration = video_duration(ffprobe, source)
             timed_label = f"{label} ({format_clock(round(duration))})"
             overlay = None
             chapters = ""
@@ -213,11 +210,20 @@ def run(
             out(f"{timed_label} → {title}")
             for track in selected:
                 out(f"  - {track.title} — {track.artist}")
+
+        thumbnail_path = _thumbnail_path(rendered)
+        if record is None or not record.thumbnail_set:
+            from . import thumbnail
+
+            thumbnail.write(ffmpeg, ffprobe, source, index, cfg, thumbnail_path, duration=duration)
+
+        if record is None:
             if client is None:
                 out(description)
                 out(f"Rendered video: {rendered}")
+                out(f"Thumbnail: {thumbnail_path}")
                 state.audio_cursor = cursor
-                skipped.append(item.relative)
+                rendered_count += 1
                 continue
 
             youtube_id = client.upload(rendered, title, description, privacy, cfg, progress=out)
@@ -235,19 +241,21 @@ def run(
             _save_state(state_path, state)
             uploaded.append(record)
 
-        record.playlist_item_id = client.add_to_playlist_top(playlist_id, record.youtube_id)
-        _save_state(state_path, state)
+        if not record.thumbnail_set:
+            client.set_thumbnail(record.youtube_id, thumbnail_path)
+            record.thumbnail_set = True
+            _save_state(state_path, state)
+        if not record.playlist_item_id:
+            record.playlist_item_id = client.add_to_playlist_top(playlist_id, record.youtube_id)
+            _save_state(state_path, state)
         _finish_video(item, cfg.done_dir, rendered)
 
     if dry_run:
-        out(f"Rendered {len(skipped)} video(s) to {cfg.output_dir}. Nothing was uploaded.")
+        out(f"Rendered {rendered_count} video(s) to {cfg.output_dir}. Nothing was uploaded.")
         return 0
     out(f"{len(uploaded)} video(s) uploaded")
     for record in uploaded:
         out(f"  - {record.title} — https://youtu.be/{record.youtube_id}")
-    out(f"{len(skipped)} video(s) skipped")
-    for name in skipped:
-        out(f"  - {name}")
     out(f"{len(already_done)} video(s) already processed")
     for name in already_done:
         out(f"  - {name}")

@@ -1,4 +1,7 @@
+"""Locate FFmpeg tools and read media metadata for rendering and frame selection."""
+
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -76,3 +79,14 @@ def _probe_json(ffprobe: Path, path: Path, options: list[str]) -> dict[str, Any]
 
 def media_duration(info: dict[str, Any]) -> float:
     return float(info["format"]["duration"])
+
+
+def video_duration(ffprobe: Path, source: Path) -> float:
+    info = probe(ffprobe, source, show_entries="format=duration")
+    try:
+        duration = media_duration(info)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise FpvError(f"Source duration is unavailable for {source}.") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise FpvError(f"Invalid source duration for {source}.")
+    return duration

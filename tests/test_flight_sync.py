@@ -1,3 +1,4 @@
+import hashlib
 import math
 from pathlib import Path
 
@@ -246,6 +247,22 @@ def test_osd_rec_pulse_and_row_gain() -> None:
     assert gain.dtype == np.float32
     assert gain[0] == 1 and gain[1] == pytest.approx(overlay_osd.SCANLINE_GAIN)
     assert gain[H // 2] == pytest.approx(1 - overlay_osd.BAND_DEPTH)
+
+
+@pytest.mark.parametrize(
+    ("frame", "digest"),
+    [
+        (0, "e899b11fd6bc63d6619734fc6836bd38485ca6d3a24ff12167c0389e4dab5746"),
+        (310, "c31a322617d92c6e2fefd9bf45b737b134cb3a561601296313c67ec87d6b0acd"),
+        (900, "e7560738e5fd6e2264117169ad9056fa95f197ae9f2369b5d5af58f00705d91f"),
+    ],
+)
+def test_osd_panel_frame_matches_reference(scenario, frame: int, digest: str) -> None:
+    flights, _ = scenario
+    clock = ClockModel(drift=0.0, offset=10.0)
+    renderer = OverlayRenderer(flights, clock, duration=60.0, style="osd")
+
+    assert hashlib.sha256(renderer.render(frame)).hexdigest() == digest
 
 
 def test_osd_roll_and_pitch_signs() -> None:

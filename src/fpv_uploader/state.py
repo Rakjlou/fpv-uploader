@@ -1,3 +1,5 @@
+"""Persist upload progress by source hash so an interrupted run can resume."""
+
 import hashlib
 import json
 import os
@@ -17,6 +19,7 @@ class VideoRecord:
     playlist_item_id: str | None
     tracks: list[str]
     uploaded_at: str
+    thumbnail_set: bool = False
 
 
 @dataclass
@@ -60,6 +63,7 @@ def load_state(path: Path) -> State:
         text_fields = (record.source, record.title, record.youtube_id, record.uploaded_at)
         if (
             type(record.index) is not int
+            or type(record.thumbnail_set) is not bool
             or not all(isinstance(value, str) for value in text_fields)
             or not isinstance(record.playlist_item_id, str | None)
             or not isinstance(record.tracks, list)
