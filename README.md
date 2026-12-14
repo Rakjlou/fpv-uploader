@@ -103,6 +103,7 @@ Set `overlay_style: current` for the previous flat panels with a 3D drone.
 The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
 All logs must come from one power-on of the drone.
 If the synchronization is not certain, the tool stops with an error and makes no video. It never guesses.
+See the [synchronization review](docs/synchronization.md) for test results and how to check past flights.
 
 For a flight folder, the YouTube description also gets chapters: one chapter for each flight of 10 seconds or more.
 YouTube requires 3 chapters or more. With fewer, the tool adds no chapters.

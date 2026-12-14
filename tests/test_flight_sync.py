@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -55,14 +56,62 @@ def scenario():
     return flights, rng
 
 
-@pytest.mark.parametrize("offset", [12.3, -15.0])
-def test_find_clock_recovers_offset_and_drift(scenario, offset: float) -> None:
-    flights, rng = scenario
+def test_frame_times_preserve_gaps_relative_to_first_frame(monkeypatch) -> None:
+    from fpv_uploader import sync
+
+    packets = "N/A,0\n3600.000000,3511\n3600.033333,0\n3600.066667,3288\n"
+    monkeypatch.setattr(sync, "run_ffprobe", lambda *args: packets)
+    assert sync.video_frame_times(Path("ffprobe"), Path("test.avi")) == pytest.approx([0.0, 0.066667])
+
+
+@pytest.mark.parametrize(("offset", "origin"), [(12.3, 0), (-15.0, 0), (12.3, 3600)])
+def test_find_clock_recovers_offset_and_drift(scenario, offset: float, origin: float) -> None:
+    flights, _ = scenario
     drift = 0.0019
-    flow = make_flow(flights, drift, offset, 160, rng)
+    flow = make_flow(flights, drift, offset, 160, np.random.default_rng(7))
+    flow[:, :2] += origin
     model = find_clock(flow, flights, out=lambda _: None)
     for v in (30.0, 80.0, 130.0):
-        assert abs(model.to_fc(v) - (v * (1 + drift) + offset)) < 0.012
+        assert abs(model.to_fc(v + origin) - (v * (1 + drift) + offset)) < 0.012
+
+
+def test_find_clock_recovers_drift_with_uneven_motion() -> None:
+    rng = np.random.default_rng(42)
+    duration = 160.0
+    flight = make_flight(20, duration, rng)
+    # Strong early motion can hide accumulated clock error during the quieter flying that follows.
+    amplitude = np.interp(flight.t - flight.start, (0, 20, 25), (2.5, 2.5, 0.25))
+    flight.gyro *= amplitude[:, None]
+    drift, offset = 0.00129, 12.3
+    flow = make_flow([flight], drift, offset, duration + 12, rng)
+
+    model = find_clock(flow, [flight], out=lambda _: None)
+
+    for v in (15.0, duration):
+        assert model.to_fc(v) == pytest.approx(v * (1 + drift) + offset, abs=0.012)
+
+
+def test_short_clip_can_recover_from_poor_coarse_drift() -> None:
+    rng = np.random.default_rng(0)
+    flight = make_flight(12.3, 26, rng)
+    # Most motion is in the first five seconds. The coarse search is off by over 2 ms/s.
+    flight.gyro *= 0.2
+    flight.gyro[flight.t < flight.start + 5] *= 15
+    flow = make_flow([flight], 0.00129, 12.3, 22, rng)
+    model = find_clock(flow, [flight], out=lambda _: None)
+    assert model.to_fc(22) == pytest.approx(12.3 + 22 * 1.00129, abs=0.012)
+
+
+@pytest.mark.parametrize("jump_at", [90, 135])
+def test_find_clock_rejects_jumps_beyond_local_search(jump_at: float) -> None:
+    rng = np.random.default_rng(42)
+    flight = make_flight(12.3, 164, rng)
+    flow = make_flow([flight], 0.00129, 12.3, 160, rng)
+    # Earlier windows already cover over half the flight. The remainder contains clear
+    # motion at a different offset that the local 300 ms search alone cannot see.
+    flow[:, :2] += 0.6 * (flow[:, :2] > jump_at)
+    with pytest.raises(SyncError, match="Inconsistent synchronization"):
+        find_clock(flow, [flight], out=lambda _: None)
 
 
 def test_find_clock_rejects_unrelated_video(scenario) -> None:
@@ -71,6 +120,65 @@ def test_find_clock_rejects_unrelated_video(scenario) -> None:
     flow = make_flow(other, 0.0, 5.0, 160, rng)
     with pytest.raises(SyncError):
         find_clock(flow, flights, out=lambda _: None)
+
+
+def test_find_clock_rejects_repeated_motion(scenario) -> None:
+    flights, _ = scenario
+    flow = make_flow(flights[:1], 0, 20, 40, np.random.default_rng(3))
+    repeat = flow.copy()
+    repeat[:, :2] += 60
+    with pytest.raises(SyncError, match="Ambiguous"):
+        find_clock(np.vstack([flow, repeat]), flights[:1], out=lambda _: None)
+
+
+def test_find_clock_requires_evidence_across_the_overlap(scenario) -> None:
+    flights, _ = scenario
+    flow = make_flow(flights, 0.0019, 12.3, 160, np.random.default_rng(3))
+    # Several good windows confirm the first arming but the rest of the video is unreadable.
+    flow[flow[:, 0] > 50, 2:] = np.nan
+    with pytest.raises(SyncError, match="verify clock drift"):
+        find_clock(flow, flights, out=lambda _: None)
+
+
+def test_find_clock_counts_only_usable_pairs(scenario) -> None:
+    flights, _ = scenario
+    t = np.arange(240) * 0.2
+    flow = np.column_stack([t, t + 0.2, np.ones((len(t), 3))])
+    flow[:120, 1] = t[:120] + 0.03
+    flow[:120, 4] = np.nan
+    with pytest.raises(SyncError, match="Too few usable frames"):
+        find_clock(flow, flights, out=lambda _: None)
+
+
+def test_exact_score_excludes_gaps_and_other_armings(scenario) -> None:
+    from fpv_uploader.sync import _Logs
+
+    flights, _ = scenario
+    logs = _Logs(flights[:2])
+    # A shift can put the same frame interval inside a log, across its edge or in the gap.
+    a = np.arange(58, 78, 0.03)
+    b = a + 0.03
+    img = np.random.default_rng(4).normal(size=(3, len(a)))
+    inside = (b < flights[0].end) | (a > flights[1].start)
+    assert logs.scores(a, b, img) == pytest.approx(logs.scores(a[inside], b[inside], img[:, inside]))
+    shifts = np.array([0.0, 0.2, 1.5])[:, None]
+    scores = logs.scores(a + shifts, b + shifts, img, flights[0])
+    first = _Logs(flights[:1])
+    for i, shift in enumerate(shifts[:, 0]):
+        only_first = first.scores(a + shift, b + shift, img)
+        assert scores[i] == pytest.approx(only_first, nan_ok=True)
+    assert np.isfinite(scores[0]) and np.isnan(scores[-1])
+
+
+def test_overlap_ignores_armings_outside_a_clip(scenario) -> None:
+    from fpv_uploader.sync import _Logs
+
+    flights, _ = scenario
+    clock = ClockModel(drift=0.002, offset=10.0)
+    # The clip starts during a disarmed gap and ends before the third arming.
+    start, end = _Logs(flights).overlap(clock, 55.0, 100.0)
+    assert clock.to_fc(start) == pytest.approx(flights[1].start)
+    assert clock.to_fc(end) == pytest.approx(flights[1].end)
 
 
 def test_chapters_follow_youtube_rules(scenario) -> None:
@@ -144,3 +252,13 @@ def test_window_check_measures_outliers_from_the_model() -> None:
           -2, 2, 8, 2, 8, 52, 2, 0, 20, 0, 20, 12, 6, 6, 6, 16, 4, -4, 8, 16]
     bias, std, worst, outliers = _check_residuals(np.array(ms) / 1000)
     assert outliers == 1 and worst <= 0.024
+
+
+def test_window_check_rejects_sustained_time_jump() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    # Over 80% of windows agree, but a second consistent offset appears at the end.
+    with pytest.raises(SyncError, match="change in timing"):
+        _check_residuals(np.array([0.0] * 20 + [-0.156, -0.144, -0.136]))
+    scattered = np.array(([0.0] * 6 + [-0.144]) * 3)
+    assert _check_residuals(scattered)[-1] == 3

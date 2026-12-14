@@ -19,8 +19,8 @@ def build_chapters(
     """Return (start second, title) pairs, or an empty list if YouTube's requirements cannot be met."""
     starts = []
     for flight in flights:
-        v0 = max(0.0, (flight.start - clock.offset) / (1 + clock.drift))
-        v1 = min(duration, (flight.end - clock.offset) / (1 + clock.drift))
+        v0 = max(0.0, clock.to_video(flight.start))
+        v1 = min(duration, clock.to_video(flight.end))
         if v1 - v0 >= MIN_CHAPTER:
             starts.append(int(math.floor(v0)))
     chapters: list[tuple[int, str]] = []

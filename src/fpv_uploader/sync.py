@@ -5,13 +5,16 @@ Yaw corresponds to horizontal translation, pitch to vertical translation, and ro
 Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correlation.
 
 1. Search all possible offsets globally with no initial guess, using FFT-based Pearson correlation.
-2. Refine the offset and drift using the exact correlation.
-3. Verify with sliding 10-second windows, rejecting outliers and checking confidence.
+2. Refine both ends of the clock model together using exact frame intervals.
+3. Check the fitted clock against local peaks in sliding 10-second windows within each log.
 If any step fails, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
+from itertools import product
 from pathlib import Path
 
 import cv2
@@ -27,15 +30,20 @@ BIN = 0.02                     # global search step (s)
 DRIFTS = np.arange(-0.005, 0.00501, 0.0005)  # tested drift rates (s/s), spanning ±5 ms/s
 MIN_OVERLAP_S = 20.0           # minimum overlap between video and logs for correlation (s)
 MIN_PEAK_RATIO = 1.3           # best peak divided by the best competing peak more than 1 s away
+MAX_DRIFT = 0.006              # s/s, allow 1 ms/s beyond the coarse search in either direction
+MIN_PAIRS = 40                 # usable frame intervals for an exact correlation
 WINDOW = 10.0
 WINDOW_STEP = 5.0
+WINDOW_SHIFTS = np.arange(-300, 301, 2) / 1000  # s, corrections to the fitted clock
+DISTANT_SHIFTS = np.r_[-1000:-300:10, 310:1001:10] / 1000  # s, look for larger time jumps
 MIN_WINDOW_SCORE = 1.5         # sum of |r| across the three axes within a window
 MIN_WINDOW_SHARPNESS = 1.8     # peak score divided by the surrounding median score
 MIN_WINDOWS = 3
+MIN_VERIFIED_SPAN = 0.5        # limit extrapolation to twice the span of agreeing windows
 MAX_RESIDUAL_STD = 0.020       # s
 MAX_RESIDUAL = 0.050           # s
 MAX_BIAS = 0.015               # s
-MIN_AGREEING = 0.8             # minimum fraction of windows within MAX_RESIDUAL of the median
+MIN_AGREEING = 0.8             # minimum fraction of windows within MAX_RESIDUAL of the model
 
 
 class SyncError(FpvError):
@@ -50,10 +58,13 @@ class ClockModel:
     def to_fc(self, v: np.ndarray | float) -> np.ndarray | float:
         return v * (1 + self.drift) + self.offset
 
+    def to_video(self, t: float) -> float:
+        return (t - self.offset) / (1 + self.drift)
+
 
 # ---------------------------------------------------------------------------------------------- optical flow
 def video_frame_times(ffprobe: Path, video: Path) -> np.ndarray:
-    """Presentation timestamps (s) for frames actually present.
+    """Presentation timestamps (s) for frames actually present, relative to the first frame.
 
     Empty AVI packets account for about 15% missing frames.
     The timestamps of frames that are present are reliable and can be used directly for synchronization.
@@ -67,9 +78,10 @@ def video_frame_times(ffprobe: Path, video: Path) -> np.ndarray:
         if int(parts[1]) > 0:
             times.append(float(parts[0]))
     pts = np.array(times)
-    if len(pts) < 2 or np.any(np.diff(pts) <= 0):
+    if len(pts) < 2 or not np.isfinite(pts).all() or np.any(np.diff(pts) <= 0):
         raise SyncError(f"Cannot read frame timestamps for {video}.")
-    return pts
+    # The panels, chapter times and reported start offset all use the first frame as time zero.
+    return pts - pts[0]
 
 
 def compute_flow(
@@ -87,6 +99,10 @@ def compute_flow(
     prev = None
     index = 0
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # A damaged stream can fill the error pipe and block the decoder while we wait for the next frame.
+    errors = []
+    reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
+    reader.start()
     try:
         while True:
             buf = proc.stdout.read(size)
@@ -113,10 +129,11 @@ def compute_flow(
                 progress(index, len(pts))
     finally:
         proc.stdout.close()
-        stderr = proc.stderr.read().decode("utf-8", "replace")
-        proc.stderr.close()
         code = proc.wait()
+        reader.join()
+        proc.stderr.close()
     if code != 0:
+        stderr = b"".join(errors).decode("utf-8", "replace")
         raise SyncError(f"ffmpeg failed while reading {video}: {stderr.strip()[-500:]}")
     if index != len(pts):
         raise SyncError(f"Decoded {index} frame(s) for {len(pts)} timestamp(s). The video cannot be used.")
@@ -129,44 +146,60 @@ def compute_flow(
 def _image_rates(flow: np.ndarray):
     t0, t1, dx, dy, ang = flow.T
     dt = t1 - t0
-    ok = np.isfinite(dx) & (dt < MAX_PAIR_GAP)
+    ok = np.isfinite(flow).all(axis=1) & (dt > 0) & (dt < MAX_PAIR_GAP)
+    if ok.sum() <= 100:
+        raise SyncError("Too few usable frames to synchronize the video.")
     # Gyro axis k (0 roll, 1 pitch, 2 yaw) and its corresponding image motion
-    img = [np.where(ok, ang, 0) / dt, np.where(ok, dy, 0) / dt, np.where(ok, dx, 0) / dt]
-    return t0, t1, ok, img
+    img = np.array([ang[ok], dy[ok], dx[ok]]) / dt[ok]
+    return t0[ok], t1[ok], img
 
 
 class _Logs:
     def __init__(self, flights: list[Flight]):
-        self.items = []
+        # load_flights supplies sorted, non-overlapping logs. Restart the integral at each arming.
+        self.flights = flights
+        self.starts = np.array([f.start for f in flights])
+        self.ends = np.array([f.end for f in flights])
+        self.t = np.concatenate([f.t for f in flights])
+        integrals = []
         for f in flights:
-            cums = [np.concatenate([[0.0], np.cumsum((g[1:] + g[:-1]) / 2 * np.diff(f.t))]) for g in f.gyro.T]
-            self.items.append((f.t, cums))
-        self.start = min(f.start for f in flights)
-        self.end = max(f.end for f in flights)
+            dt = np.diff(f.t)
+            cums = [np.concatenate([[0.0], np.cumsum((g[1:] + g[:-1]) / 2 * dt)]) for g in f.gyro.T]
+            integrals.append(cums)
+        self.cums = np.concatenate(integrals, axis=1)
 
-    def scores(self, t0, t1, ok, img, offset, drift):
-        """Sum |r| across the three axes for image motion and gyro readings averaged over each frame interval."""
-        a = t0 * (1 + drift) + offset
-        b = t1 * (1 + drift) + offset
-        g = [[], [], []]
-        im = [[], [], []]
-        for tg, cums in self.items:
-            sel = ok & (a > tg[0]) & (b < tg[-1])
-            if not sel.any():
-                continue
-            for k in range(3):
-                g[k].append((np.interp(b[sel], tg, cums[k]) - np.interp(a[sel], tg, cums[k])) / (b[sel] - a[sel]))
-                im[k].append(img[k][sel])
-        n = sum(len(x) for x in g[0])
-        if n < 40:
-            return None, n
+    def overlap(self, clock: ClockModel, start: float, end: float) -> tuple[float, float]:
+        """Video time from the first to the last log visible in this clip."""
+        visible = (self.ends > clock.to_fc(start)) & (self.starts < clock.to_fc(end))
+        if not visible.any():
+            raise SyncError("The video does not overlap any blackbox logs.")
+        return max(start, clock.to_video(self.starts[visible][0])), min(end, clock.to_video(self.ends[visible][-1]))
+
+    def scores(self, a, b, img, flight: Flight | None = None):
+        """Sum |Pearson r| over axes for frame intervals [a, b] in FC time.
+
+        For refinement, score one clock across all logs. For verification, each row is a shift
+        of the same window. Recompute the means over just the pairs covered at that shift.
+        """
+        if flight is None:
+            # A pair is inside one log if more logs started before a than ended by b.
+            inside = np.searchsorted(self.starts, a) > np.searchsorted(self.ends, b, side="right")
+        else:
+            inside = (a > flight.start) & (b < flight.end)
+        n = inside.sum(axis=-1)
+
+        def centered(x):
+            mean = (x * inside).sum(axis=-1, keepdims=True) / np.maximum(n[..., None], 1)
+            return (x - mean) * inside
+
         total = 0.0
-        for k in range(3):
-            x, y = np.concatenate(g[k]), np.concatenate(im[k])
-            if x.std() == 0 or y.std() == 0:
-                return None, n
-            total += abs(float(np.corrcoef(x, y)[0, 1]))
-        return total, n
+        for integral, image in zip(self.cums, img):
+            delta = np.interp(b, self.t, integral) - np.interp(a, self.t, integral)
+            x, y = centered(delta / (b - a)), centered(image)
+            norm = np.sqrt((x * x).sum(axis=-1) * (y * y).sum(axis=-1))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                total += np.abs((x * y).sum(axis=-1) / norm)
+        return np.where((n >= MIN_PAIRS) & np.isfinite(total), total, np.nan)
 
 
 class _Spectra:
@@ -219,7 +252,8 @@ def _bin_mean(times, values, start, nbins):
     return mean, (c > 0).astype(float)
 
 
-def _global_search(t0, t1, ok, img, flights: list[Flight], fc_start: float, fc_end: float):
+def _global_search(t0, t1, img, flights: list[Flight]):
+    fc_start, fc_end = flights[0].start, flights[-1].end
     ny = int(np.ceil((fc_end - fc_start) / BIN)) + 1
     t = np.concatenate([f.t for f in flights])
     gyro = []
@@ -230,44 +264,65 @@ def _global_search(t0, t1, ok, img, flights: list[Flight], fc_start: float, fc_e
     n_min = MIN_OVERLAP_S / BIN * 0.5
     results = []  # (score[lag], offsets, drift)
     for drift in DRIFTS:
-        centre = (t0[ok] + t1[ok]) / 2 * (1 + drift)
+        centre = (t0 + t1) / 2 * (1 + drift)
         c0 = centre.min()
         nx = int(np.ceil((centre.max() - c0) / BIN)) + 1
-        binned = [_bin_mean(centre, img[k][ok], c0, nx) for k in range(3)]
+        binned = [_bin_mean(centre, axis, c0, nx) for axis in img]
         mx = binned[0][1]
         score, lags = _pearson_all_lags([mean * mx for mean, _ in binned], mx, spectra, n_min)
         results.append((score, fc_start + lags * BIN - c0, drift))
-    best = max(((float(s.max()), float(o[int(np.argmax(s))]), d) for s, o, d in results))
-    # The runner-up is the highest score more than 1 s from the selected peak across all drift rates
+    score, offset, drift = max((float(s.max()), float(o[int(np.argmax(s))]), d) for s, o, d in results)
+    if score <= 0:
+        raise SyncError("Too little overlapping motion to synchronize the video and blackbox logs.")
+
+    # Compare at the start of the video. A comparison at timestamp zero can mistake a
+    # neighbouring drift rate for a rival if the timestamps start far from zero.
     rival = 0.0
-    for s, o, _ in results:
-        far = np.abs(o - best[1]) > 1.0
+    for s, o, d in results:
+        far = np.abs(o - offset + (d - drift) * t0[0]) > 1.0
         if far.any():
             rival = max(rival, float(s[far].max()))
-    return best, rival
+    return ClockModel(drift, offset), score / rival if rival > 0 else float("inf")
 
 
-def _refine(logs: _Logs, t0, t1, ok, img, offset, drift, v_mid):
-    """Use coordinate descent on offset at the video midpoint and drift, two weakly correlated parameters."""
-    mid = offset + drift * v_mid  # local offset at the midpoint of the overlap
+def _refine(logs: _Logs, t0, t1, img, seed: ClockModel) -> ClockModel:
+    """Search jointly for corrections in ms at the two ends of the overlap.
 
-    def score(m, d):
-        s, _ = logs.scores(t0, t1, ok, img, m - d * v_mid, d)
-        return -1.0 if s is None else s
+    When most motion is near one end, changing drift alone can spoil the alignment there.
+    Moving the opposite endpoint leaves that motion aligned. Both axes have the same resolution
+    in time regardless of video length.
+    """
+    start, end = logs.overlap(seed, t0[0], t1[-1])
 
-    best = score(mid, drift)
-    for span, step, dspan, dstep in ((0.1, 0.004, 0.001, 0.0001), (0.02, 0.001, 0.0002, 0.00002),
-                                     (0.004, 0.0005, 0.00004, 0.00001)):
-        for _ in range(2):
-            for m in np.arange(mid - span, mid + span + step / 2, step):
-                s = score(float(m), drift)
+    def clock(left, right):
+        change = (right - left) / 1000 / (end - start)
+        return ClockModel(seed.drift + change, seed.offset + left / 1000 - change * start)
+
+    @cache
+    def score(left, right):
+        candidate = clock(left, right)
+        # A short overlap can give a good offset but a poor coarse drift estimate.
+        if abs(candidate.drift) > MAX_DRIFT:
+            return -1.0
+        s = float(logs.scores(candidate.to_fc(t0), candidate.to_fc(t1), img))
+        return s if np.isfinite(s) else -1.0
+
+    left = right = 0
+    best = score(left, right)
+    for step in (20, 8, 4, 2, 1, 0.5):
+        # Re-centre a small grid until stationary. Bound the work even on a noisy slope.
+        for _ in range(6):
+            x, y = left, right
+            for i, j in product(range(-2, 3), repeat=2):
+                a, b = x + i * step, y + j * step
+                s = score(a, b)
                 if s > best:
-                    best, mid = s, float(m)
-            for d in np.arange(drift - dspan, drift + dspan + dstep / 2, dstep):
-                s = score(mid, float(d))
-                if s > best:
-                    best, drift = s, float(d)
-    return best, mid - drift * v_mid, drift
+                    best, left, right = s, a, b
+            if (left, right) == (x, y):
+                break
+    if best < 0:
+        raise SyncError("Too few correlated frame pairs to refine synchronization.")
+    return clock(left, right)
 
 
 def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
@@ -284,6 +339,12 @@ def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
         raise SyncError(
             f"Inconsistent synchronization. Only {int(agreeing.sum())} of {len(residuals)} 10-second window(s) "
             "agree. The video and blackbox logs do not appear to match.")
+    # The same evidence that confirms a clock can contradict it. Consecutive windows
+    # that agree on a different offset can indicate a time jump, even near the end.
+    for i in np.flatnonzero(~agreeing):
+        run = residuals[i:i + MIN_WINDOWS]
+        if len(run) == MIN_WINDOWS and not agreeing[i:i + MIN_WINDOWS].any() and run.std() <= MAX_RESIDUAL_STD:
+            raise SyncError("Inconsistent synchronization. Consecutive windows indicate a change in timing.")
     kept = residuals[agreeing]
     bias, std, worst = float(kept.mean()), float(kept.std()), float(np.abs(kept).max())
     if abs(bias) > MAX_BIAS or std > MAX_RESIDUAL_STD:
@@ -293,61 +354,63 @@ def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
     return bias, std, worst, int((~agreeing).sum())
 
 
-def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print) -> ClockModel:
-    if not np.isfinite(flow[:, 2]).sum() > 100:
-        raise SyncError("Too few usable frames to synchronize the video.")
-    t0, t1, ok, img = _image_rates(flow)
-    logs = _Logs(flights)
+def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel):
+    """Measure local time errors without using the verification windows to fit the clock."""
+    windows = []
+    a, b = clock.to_fc(t0), clock.to_fc(t1)
+    for f in logs.flights:
+        ws = max(t0[0], clock.to_video(f.start))
+        end = min(t1[-1], clock.to_video(f.end))
+        while ws + WINDOW * 0.6 <= end:
+            # A partial final window must not borrow motion from the next arming.
+            win = (t0 >= ws) & (t1 <= min(ws + WINDOW, end))
+            ws += WINDOW_STEP
+            if win.sum() < MIN_PAIRS:
+                continue
+            # Keep the fitted drift within each window. Using a constant offset can introduce
+            # up to 25 ms of error at the edges of a 10 s window at 5 ms/s.
+            shifts = WINDOW_SHIFTS
+            scores = logs.scores(a[win] + shifts[:, None], b[win] + shifts[:, None], img[:, win], f)
+            if not np.isfinite(scores).any():
+                continue
+            threshold = max(MIN_WINDOW_SCORE, MIN_WINDOW_SHARPNESS * np.nanmedian(scores))
+            if np.nanmax(scores) <= threshold:
+                # A jump beyond 300 ms can make an otherwise clear stretch of motion disappear
+                # from the local search. These extra peaks can only count against the clock.
+                shifts = DISTANT_SHIFTS
+                scores = logs.scores(a[win] + shifts[:, None], b[win] + shifts[:, None], img[:, win], f)
+            if np.any(scores > threshold):
+                windows.append((t0[win][0], t1[win][-1], shifts[np.nanargmax(scores)]))
+    if len(windows) < MIN_WINDOWS:
+        raise SyncError(
+            f"Could not verify synchronization. Found {len(windows)} usable 10-second window(s), with {MIN_WINDOWS} "
+            "required. There may be too little movement in the flight.")
+    return np.array(windows).T
 
-    (score, offset, drift), rival = _global_search(t0, t1, ok, img, flights, logs.start, logs.end)
-    ratio = score / rival if rival > 0 else float("inf")
-    out(f"    Global search: offset {offset:+.2f} s, drift {drift * 1e3:+.1f} ms/s, "
+
+def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print) -> ClockModel:
+    t0, t1, img = _image_rates(flow)
+    seed, ratio = _global_search(t0, t1, img, flights)
+    out(f"    Global search: offset {seed.offset:+.2f} s, drift {seed.drift * 1e3:+.1f} ms/s, "
         f"peak score {ratio:.2f}x the runner-up")
-    if score <= 0 or ratio < MIN_PEAK_RATIO:
+    if ratio < MIN_PEAK_RATIO:
         raise SyncError(
             f"Ambiguous synchronization. The best alignment scored only {ratio:.2f} times as high as the runner-up "
             f"(minimum {MIN_PEAK_RATIO}). There may be too little movement in the flight.")
 
-    covered = ok & (t0 * (1 + drift) + offset > logs.start) & (t1 * (1 + drift) + offset < logs.end)
-    v_mid = float(np.median(t0[covered])) if covered.any() else float(np.median(t0))
-    _, offset, drift = _refine(logs, t0, t1, ok, img, offset, drift, v_mid)
-    out(f"    Refined offset: {offset:+.3f} s, drift: {drift * 1e3:+.2f} ms/s")
+    logs = _Logs(flights)
+    clock = _refine(logs, t0, t1, img, seed)
+    out(f"    Refined offset: {clock.offset:+.3f} s, drift: {clock.drift * 1e3:+.2f} ms/s")
 
-    # Verify with sliding windows
-    points = []
-    for f in flights:
-        v_start = (f.start - offset) / (1 + drift)
-        v_end = (f.end - offset) / (1 + drift)
-        ws = v_start
-        while ws + WINDOW * 0.6 <= v_end:
-            we = ws + WINDOW
-            mid = (ws + we) / 2
-            predicted = mid * drift + offset
-            grid = np.arange(predicted - 0.3, predicted + 0.3001, 0.002)
-            win = (t0 >= ws) & (t1 <= we)
-            w_t0, w_t1, w_ok, w_img = t0[win], t1[win], ok[win], [x[win] for x in img]
-            scores = []
-            for o in grid:
-                # Use a constant local offset within the window, t_fc = t + o
-                s, _ = logs.scores(w_t0, w_t1, w_ok, w_img, o, 0.0)
-                scores.append(np.nan if s is None else s)
-            scores = np.array(scores)
-            if np.isfinite(scores).any():
-                i = int(np.nanargmax(scores))
-                sharp = scores[i] / np.nanmedian(scores)
-                if scores[i] > MIN_WINDOW_SCORE and sharp > MIN_WINDOW_SHARPNESS:
-                    points.append((mid, float(grid[i])))
-            ws += WINDOW_STEP
-    if len(points) < MIN_WINDOWS:
-        raise SyncError(
-            f"Could not verify synchronization. Found {len(points)} usable 10-second window(s), with {MIN_WINDOWS} "
-            "required. There may be too little movement in the flight.")
-    p = np.array(points)
-    # Check each window against the model fitted to all frames. An isolated window may pick up a spurious
-    # peak (little movement or the edge of a log), so drop it if the vast majority agree.
-    residuals = p[:, 1] - (drift * p[:, 0] + offset)
+    starts, ends, residuals = _window_residuals(logs, t0, t1, img, clock)
     bias, std, worst, outliers = _check_residuals(residuals)
-    out(f"    {len(points) - outliers} matching 10-second window(s)"
+    # Frame pairs rejected for poor flow are still part of the video we will render.
+    # A cluster of sharp windows at one end cannot verify drift across the whole overlap.
+    start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+    kept = np.abs(residuals) <= MAX_RESIDUAL
+    if ends[kept].max() - starts[kept].min() < MIN_VERIFIED_SPAN * (end - start):
+        raise SyncError("Could not verify clock drift. Matching windows cover too little of the flight.")
+    out(f"    {len(residuals) - outliers} matching 10-second window(s)"
         + (f" ({outliers} outlier(s) dropped)" if outliers else "")
         + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
-    return ClockModel(drift=drift, offset=offset)
+    return clock
