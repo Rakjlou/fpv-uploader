@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from fpv_uploader.config import Config, ConfigError, load_config, parse_title_number, render_description, render_title
+from fpv_uploader.config import (
+    Config, ConfigError, load_config, parse_title_number, render_description, render_title, title_lines,
+)
 
 
 def test_load_example(tmp_path: Path) -> None:
@@ -19,6 +21,7 @@ def test_load_example(tmp_path: Path) -> None:
     assert cfg.overlay_style == "osd"
     assert cfg.video_extensions == [".avi"]
     assert cfg.playlist_id is None
+    assert cfg.thumbnail_title == "Tiny Whoop Sessions"
     assert render_title(cfg, cfg.start_index) == "Air75II - Flight #25"
     tracks = [
         SimpleNamespace(title="First", artist="Artist A"),
@@ -79,6 +82,11 @@ def test_config_paths_are_relative_to_the_config_directory(tmp_path: Path) -> No
         ("crossfade_seconds", "-0.1"),
         ("crossfade_seconds", "false"),
         ("fade_out_seconds", "-1"),
+        ("aspect", '"4/3"'),
+        ("aspect", '"4_0:30"'),
+        ("aspect", '"4:0"'),
+        ("aspect", '"-4:3"'),
+        ("aspect", '"0:3"'),
     ],
 )
 def test_invalid_config_values(tmp_path: Path, key: str, value: str) -> None:
@@ -108,6 +116,21 @@ def test_title_character_limit() -> None:
     assert render_title(Config(title_template="©" * 100), 1) == "©" * 100
     with pytest.raises(ConfigError, match="100 characters"):
         render_title(Config(title_template="©" * 101), 1)
+
+
+def test_thumbnail_title_wraps_and_uppercases() -> None:
+    assert title_lines(Config()) == ["TINY WHOOP", "SESSIONS"]
+
+
+@pytest.mark.parametrize(
+    ("title", "message"),
+    [("WHOOP!", "cannot draw"), ("ABCDEFGHIJK", "10 characters"), ("SEVEN EIGHT ELEVEN", "2 lines")],
+)
+def test_thumbnail_title_rejects_unsupported_text(tmp_path: Path, title: str, message: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f'thumbnail_title: "{title}"', encoding="utf-8")
+    with pytest.raises(ConfigError, match=f"thumbnail_title.*{message}"):
+        load_config(path)
 
 
 def test_parse_title_number_with_default_template() -> None:

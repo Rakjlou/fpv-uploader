@@ -116,10 +116,21 @@ Thus two computers that publish to the same playlist share the same numbers.
 
 The new video goes to position 0 of the playlist. Set the playlist sort order to **Manual** in YouTube Studio.
 
+## Thumbnails
+
+Each new upload gets a 1280×720 JPEG thumbnail. The tool uses motion and sharpness to select a frame, then adds the playlist name, the flight number, and a wireframe drone in the analog OSD style.
+`render` writes the JPEG next to the rendered video and prints its path.
+
+Set `thumbnail_title` in `config.yaml` to change the playlist name shown on the thumbnail. The default is `Tiny Whoop Sessions`.
+The tool uses uppercase and fits whole words into up to 2 lines of 10 characters each. The OSD font supports letters A–Z, digits, spaces, and `. - + / ° % :`.
+
+Setting the thumbnail costs 50 YouTube Data API quota units per upload. The default quota is 10,000 units per day.
+YouTube can require a [verified channel](https://www.youtube.com/verify) for custom thumbnails.
+
 ## Resume after an interruption
 
 The state file (`state.json`) records each source by its SHA-256 hash.
-If a publish task stops, start it again. The tool does only the missing steps: playlist addition, or move to `done/`.
+If a publish task stops after the upload, start it again. The tool finishes any pending thumbnail upload, playlist addition, or move to `done/`.
 If the task stops while YouTube receives the file, the next task can upload a duplicate.
 
 ## Configuration
@@ -148,7 +159,7 @@ In **Testing** status, the authorization expires after 7 days. The tool then ope
 | The browser opens during a task. | The 7-day authorization expired. Authorize again. If the error occurs during an upload, start the task again. |
 | `manualSortRequired` | Set the playlist sort order to **Manual**. Start the task again. |
 | A track has no entry in `tracks.yaml`. | Select **Tools › Sync tracks**. |
-| The YouTube quota is exceeded. | Wait for the daily reset. The default quota is 100 uploads per day for each API project. See [YouTube API quotas](https://developers.google.com/youtube/data/determine_quota_cost). |
+| The YouTube quota is exceeded. | Wait for the daily reset. The default upload limit is 100 uploads per day for each API project. See [YouTube API quotas](https://developers.google.com/youtube/data/determine_quota_cost). |
 | The synchronization fails. | Make sure that the video and the logs come from the same flight session. |
 | The drone or the SD card is not detected. | Close Betaflight Configurator. Press **R**. If it still fails, use the command line with `--port` and `--sd`. |
 

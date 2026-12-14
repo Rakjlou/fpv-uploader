@@ -1,3 +1,5 @@
+"""Authorize access to YouTube and manage videos, thumbnails and playlists."""
+
 import json
 import os
 import random
@@ -23,14 +25,14 @@ from .errors import FpvError
 
 
 # playlistItems.insert requires the youtube scope because youtube.upload does not cover it.
-# The youtube scope also covers videos.insert and playlists.list.
+# The youtube scope also covers videos.insert, thumbnails.set and playlists.list.
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 _REAUTHORIZE = "YouTube authorization expired or was revoked. Run the command again to reauthorize in the browser."
 _REOPEN_BROWSER = "YouTube authorization expired or was revoked. Reopening the browser to reauthorize."
 _TRANSIENT_HTTP = (500, 502, 503, 504)
 _NETWORK_ERRORS = (httplib2.HttpLib2Error, OSError, HTTPException)
 _UPLOAD_ATTEMPTS = 10
-_PLAYLIST_ATTEMPTS = 3
+_WRITE_ATTEMPTS = 3
 
 
 class UploadError(FpvError):
@@ -149,6 +151,21 @@ class YouTubeClient:
         self._service = service
         self._sleep = sleep
 
+    def _execute_write(self, request: HttpRequest, action: str) -> dict[str, Any]:
+        attempt = 1
+        while True:
+            try:
+                return request.execute()
+            except HttpError as exc:
+                if exc.status_code not in _TRANSIENT_HTTP or attempt == _WRITE_ATTEMPTS:
+                    raise
+                self._sleep(random.random() * 2**attempt)
+                attempt += 1
+            except RefreshError as exc:
+                raise FpvError(_REAUTHORIZE) from exc
+            except (*_NETWORK_ERRORS, TransportError) as exc:
+                raise FpvError(f"{action} ({exc}).") from exc
+
     def upload(
         self,
         path: Path,
@@ -201,6 +218,28 @@ class YouTubeClient:
         progress("YouTube upload: 100%")
         return response["id"]
 
+    def set_thumbnail(self, video_id: str, path: Path) -> None:
+        try:
+            media = MediaFileUpload(str(path), mimetype="image/jpeg")
+        except OSError as exc:
+            raise FpvError(f"Cannot read thumbnail {path} ({exc}).") from exc
+
+        action = "Could not set the YouTube thumbnail"
+        with media.stream():
+            request = self._service.thumbnails().set(videoId=video_id, media_body=media)
+            try:
+                self._execute_write(request, action)
+            except HttpError as exc:
+                reason = _http_reason(exc)
+                if exc.status_code == 403 and reason == "forbidden":
+                    raise FpvError(
+                        "YouTube refused the custom thumbnail. Custom thumbnails may require a verified channel. "
+                        "Verify your channel at https://www.youtube.com/verify."
+                    ) from exc
+                if exc.status_code == 429 and reason == "uploadRateLimitExceeded":
+                    raise FpvError("YouTube reports too many thumbnails uploaded recently. Retry later.") from exc
+                raise FpvError(f"{action} ({_http_message(exc)}).") from exc
+
     def add_to_playlist_top(self, playlist_id: str, video_id: str) -> str:
         body = {
             "snippet": {
@@ -210,23 +249,13 @@ class YouTubeClient:
             }
         }
         request = self._service.playlistItems().insert(part="snippet", body=body)
-        attempt = 1
-        while True:
-            try:
-                response = request.execute()
-            except HttpError as exc:
-                if _http_reason(exc) == "manualSortRequired":
-                    raise FpvError("Set the playlist sort order to Manual to add the video at the top.") from exc
-                if exc.status_code not in _TRANSIENT_HTTP or attempt == _PLAYLIST_ATTEMPTS:
-                    raise FpvError(f"Could not add the video to the playlist ({_http_message(exc)}).") from exc
-                self._sleep(random.random() * 2**attempt)
-                attempt += 1
-            except RefreshError as exc:
-                raise FpvError(_REAUTHORIZE) from exc
-            except (*_NETWORK_ERRORS, TransportError) as exc:
-                raise FpvError(f"Could not add the video to the playlist ({exc}).") from exc
-            else:
-                break
+        action = "Could not add the video to the playlist"
+        try:
+            response = self._execute_write(request, action)
+        except HttpError as exc:
+            if _http_reason(exc) == "manualSortRequired":
+                raise FpvError("Set the playlist sort order to Manual to add the video at the top.") from exc
+            raise FpvError(f"{action} ({_http_message(exc)}).") from exc
 
         if "id" not in response:
             raise FpvError("YouTube returned no playlist item ID after adding the video.")

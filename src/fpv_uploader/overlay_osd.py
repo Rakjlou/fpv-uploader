@@ -1,6 +1,7 @@
-"""Draw Betaflight-style telemetry on a transparent 960 × 540 layer.
+"""Draw Betaflight-style telemetry on a transparent layer sized per instance.
 
-The pixel font, seven-segment digits and wireframes use hard-edged pixels.
+The layer defaults to 960 × 540. The pixel font, seven-segment digits and
+wireframes use hard-edged pixels.
 Build a black outline from all strokes, then composite all fills over it so
 adjacent strokes stay visible. Double the result with nearest-neighbor
 scaling, then apply analog damage to the panels. The video frame index seeds
@@ -17,6 +18,7 @@ from .overlay import (
     GRAPH_X0, GRAPH_X1, GRAPHS, H, LENS_BOX, MOTOR_DISPLAY, PANEL, PROPS, RPM_FULL_SCALE, STICK_R, STICK_REACH,
     STICKS_Y, TRAIL, W, OverlayRenderer, _box, attitude_matrix, finite_runs,
 )
+from .osd_font import FONT
 
 WHITE = (245, 245, 245, 255)
 GREY = (150, 150, 150, 255)
@@ -24,6 +26,7 @@ GHOST = (255, 255, 255, 34)
 
 # The layout uses full-resolution pixels. Font and digit dimensions are in layer pixels.
 SCALE = 2
+OUTLINE_NATIVE_PX = 1
 FONT_HEIGHT = 7
 FONT_WIDTH = 5
 FONT_GAP = 1
@@ -81,52 +84,6 @@ NOISE_SIGMA = 7.0  # In 8-bit intensity levels.
 JITTER_ROWS = 40  # Per frame.
 JITTER_SHIFT_PX = 2
 
-FONT = {
-    "A": "01110 10001 10001 11111 10001 10001 10001",
-    "B": "11110 10001 10001 11110 10001 10001 11110",
-    "C": "01111 10000 10000 10000 10000 10000 01111",
-    "D": "11110 10001 10001 10001 10001 10001 11110",
-    "E": "11111 10000 10000 11110 10000 10000 11111",
-    "F": "11111 10000 10000 11110 10000 10000 10000",
-    "G": "01111 10000 10000 10111 10001 10001 01111",
-    "H": "10001 10001 10001 11111 10001 10001 10001",
-    "I": "11111 00100 00100 00100 00100 00100 11111",
-    "J": "00111 00010 00010 00010 00010 10010 01100",
-    "K": "10001 10010 10100 11000 10100 10010 10001",
-    "L": "10000 10000 10000 10000 10000 10000 11111",
-    "M": "10001 11011 10101 10101 10001 10001 10001",
-    "N": "10001 11001 10101 10011 10001 10001 10001",
-    "O": "01110 10001 10001 10001 10001 10001 01110",
-    "P": "11110 10001 10001 11110 10000 10000 10000",
-    "Q": "01110 10001 10001 10001 10101 10010 01101",
-    "R": "11110 10001 10001 11110 10100 10010 10001",
-    "S": "01111 10000 10000 01110 00001 00001 11110",
-    "T": "11111 00100 00100 00100 00100 00100 00100",
-    "U": "10001 10001 10001 10001 10001 10001 01110",
-    "V": "10001 10001 10001 10001 10001 01010 00100",
-    "W": "10001 10001 10001 10101 10101 11011 10001",
-    "X": "10001 10001 01010 00100 01010 10001 10001",
-    "Y": "10001 10001 01010 00100 00100 00100 00100",
-    "Z": "11111 00001 00010 00100 01000 10000 11111",
-    "0": "01110 10001 10001 10001 10001 10001 01110",
-    "1": "00100 01100 00100 00100 00100 00100 01110",
-    "2": "01110 10001 00001 00010 00100 01000 11111",
-    "3": "11110 00001 00001 01110 00001 00001 11110",
-    "4": "00010 00110 01010 10010 11111 00010 00010",
-    "5": "11111 10000 10000 11110 00001 00001 11110",
-    "6": "01110 10000 10000 11110 10001 10001 01110",
-    "7": "11111 00001 00010 00100 01000 01000 01000",
-    "8": "01110 10001 10001 01110 10001 10001 01110",
-    "9": "01110 10001 10001 01111 00001 00001 01110",
-    " ": "00000 00000 00000 00000 00000 00000 00000",
-    ".": "00000 00000 00000 00000 00000 11000 11000",
-    "-": "00000 00000 00000 11100 00000 00000 00000",
-    "+": "00000 00100 00100 11111 00100 00100 00000",
-    "/": "00001 00001 00010 00100 01000 10000 10000",
-    "°": "01100 10010 10010 01100 00000 00000 00000",
-    "%": "11001 11010 00010 00100 01000 01011 10011",
-    ":": "00000 11000 11000 00000 11000 11000 00000",
-}
 FONT_POINTS = {
     char: [(x, y) for y, row in enumerate(bitmap.split()) for x, bit in enumerate(row) if bit == "1"]
     for char, bitmap in FONT.items()
@@ -142,8 +99,8 @@ SEGMENTS = {
 class OsdLayer:
     """Draw fills on the pixel grid, with positions given in canvas pixels."""
 
-    def __init__(self):
-        self.fills = Image.new("RGBA", (W // SCALE, H // SCALE))
+    def __init__(self, size: tuple[int, int] = (W // SCALE, H // SCALE)):
+        self.fills = Image.new("RGBA", size)
         self.draw = ImageDraw.Draw(self.fills)
 
     def line(self, points, fill=WHITE):
@@ -208,14 +165,19 @@ class OsdLayer:
                     self.draw.rectangle(rect, fill=fill)
             px += cw + DIGIT_GAP
 
+    def outlined(self, *, outline_ghosts: bool, box: tuple[int, int, int, int] | None = None) -> Image.Image:
+        fills = self.fills if box is None else self.fills.crop(box)
+        # A one-pixel dilation treats corners, text and overlapping strokes alike.
+        alpha = fills.getchannel("A").filter(ImageFilter.MaxFilter(2 * OUTLINE_NATIVE_PX + 1))
+        threshold = 1 if outline_ghosts else 255
+        layer = Image.new("RGBA", fills.size)
+        layer.putalpha(alpha.point([0] * threshold + [255] * (256 - threshold)))
+        layer.alpha_composite(fills)
+        return layer
+
     def flush(self, x: int) -> np.ndarray:
         # The video area is empty, so only rasterize the part that will be composited.
-        fills = self.fills.crop((x // SCALE, 0, (x + PANEL) // SCALE, H // SCALE))
-        # A one-pixel dilation treats corners, text and overlapping strokes alike.
-        alpha = fills.getchannel("A")
-        layer = Image.new("RGBA", fills.size)
-        layer.putalpha(alpha.filter(ImageFilter.MaxFilter(3)).point([0] + [255] * 255))
-        layer.alpha_composite(fills)
+        layer = self.outlined(outline_ghosts=True, box=(x // SCALE, 0, (x + PANEL) // SCALE, H // SCALE))
         # Mask the grey channel at layer resolution. Nearest-neighbor scaling just duplicates those pixels.
         panel = Image.new("L", layer.size)
         panel.paste(layer.getchannel("G"), mask=layer.getchannel("A"))
@@ -326,7 +288,7 @@ def roll_pitch(quat) -> tuple[float, float]:
     return roll, -nose_down
 
 
-def _draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
+def draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
     c, s = math.cos(angle), math.sin(angle)
     if rear:
         rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -354,8 +316,8 @@ def _draw_attitude(osd: OsdLayer, renderer: OverlayRenderer, i: int, cx: int):
     valid = np.isfinite(quat).all()
     roll, pitch = roll_pitch(quat) if valid else (0.0, 0.0)
     osd.text(cx, ATTITUDE_TITLE_Y, "ATTITUDE")
-    _draw_view(osd, cx, REAR_Y, roll, rear=True)
-    _draw_view(osd, cx, SIDE_Y, -pitch, rear=False)
+    draw_view(osd, cx, REAR_Y, roll, rear=True)
+    draw_view(osd, cx, SIDE_Y, -pitch, rear=False)
     for x, label, angle in ((W - PANEL + ROLL_X, "ROLL", roll), (W - PANEL + PITCH_X, "PITCH", pitch)):
         text = (str(round(math.degrees(angle))) if valid else "--").rjust(3)
         width = osd.seven_width(text)
@@ -427,19 +389,31 @@ def _draw_motors(osd: OsdLayer, rpm: np.ndarray, cx: int):
     osd.text(cx, RPM_CAPTION_Y, "RPM X1000", fill=GREY)
 
 
-def _analog_damage(panel: np.ndarray, rng: np.random.Generator, rows, shifts) -> np.ndarray:
-    # The source is monochrome. Smear one channel, then offset red and blue inside the panel.
-    signal = np.asarray(panel, dtype=np.float32)
+def _jitter(rng: np.random.Generator, height: int) -> tuple[np.ndarray, np.ndarray]:
+    rows = rng.choice(height, JITTER_ROWS, replace=False)
+    shifts = rng.integers(-JITTER_SHIFT_PX, JITTER_SHIFT_PX + 1, JITTER_ROWS)
+    return rows, shifts
+
+
+def _analog_damage(
+    signal: np.ndarray, rng: np.random.Generator, rows, shifts, scanline_gain: float = SCANLINE_GAIN
+) -> np.ndarray:
+    """Apply analog damage to a grey or RGB signal and return RGB pixels."""
+    # Smear each source channel, then offset red and blue inside the image.
+    signal = np.asarray(signal, dtype=np.float32)
+    if signal.ndim == 3:
+        signal = signal.transpose(2, 0, 1)
     smear = signal * SMEAR_WEIGHTS[0]
     for shift, weight in enumerate(SMEAR_WEIGHTS[1:], 1):
-        smear[:, shift:] += weight * signal[:, :-shift]
+        smear[..., shift:] += weight * signal[..., :-shift]
+    red, green, blue = (smear, smear, smear) if smear.ndim == 2 else smear
     # Keep channels contiguous and broadcast the same noise across all three.
-    rgb = np.zeros((3, *smear.shape), dtype=np.float32)
-    rgb[0, :, RED_SHIFT_PX:] = smear[:, :-RED_SHIFT_PX]
-    rgb[1] = smear
-    rgb[2, :, :BLUE_SHIFT_PX] = smear[:, -BLUE_SHIFT_PX:]
-    rgb[:, 1::2] *= SCANLINE_GAIN
-    noise = rng.standard_normal(smear.shape, dtype=np.float32)
+    rgb = np.zeros((3, *green.shape), dtype=np.float32)
+    rgb[0, :, RED_SHIFT_PX:] = red[:, :-RED_SHIFT_PX]
+    rgb[1] = green
+    rgb[2, :, :BLUE_SHIFT_PX] = blue[:, -BLUE_SHIFT_PX:]
+    rgb[:, 1::2] *= scanline_gain
+    noise = rng.standard_normal(green.shape, dtype=np.float32)
     noise *= NOISE_SIGMA
     rgb += noise
     for row, shift in zip(rows, shifts):
@@ -458,8 +432,7 @@ def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
     _draw_motors(osd, renderer.data["rpm"][i], cx)
 
     rng = np.random.default_rng(i - TRAIL)
-    rows = rng.choice(H, JITTER_ROWS, replace=False)
-    shifts = rng.integers(-JITTER_SHIFT_PX, JITTER_SHIFT_PX + 1, JITTER_ROWS)
+    rows, shifts = _jitter(rng, H)
     for x in (0, W - PANEL):
         buf[:, x:x + PANEL] = _analog_damage(osd.flush(x), rng, rows, shifts)
     return buf.tobytes()

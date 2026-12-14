@@ -44,10 +44,11 @@ For each source, the pipeline does this:
 2. Pick tracks (`soundtrack.py`, either `random` or `loop` with a persisted cursor).
 3. Render (`render.py`).
 4. Upload (`youtube.py`).
-5. Insert the video at playlist position 0.
-6. Move the source (or the whole flight folder) to `done/`.
+5. Set the custom thumbnail (`thumbnail.py` and `youtube.py`).
+6. Insert the video at playlist position 0.
+7. Move the source (or the whole flight folder) to `done/`.
 
-**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically right after the upload, then again after the playlist insert. A rerun finishes a half-done item: it does only the playlist insert, or only the move.
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload, after setting the thumbnail, and after the playlist insert. A rerun finishes the pending steps without rendering or uploading the video again.
 
 **Flight numbering is shared across computers.** Right before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from every title in the target playlist, from the local records, and from numbers assigned earlier in the run, plus 1. `start_index` is only the floor. `render` (internally `pipeline.run(dry_run=True)`) never calls YouTube, so its numbers are provisional.
 

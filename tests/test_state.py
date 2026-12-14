@@ -69,6 +69,16 @@ def test_state_round_trip(tmp_path: Path, state: State) -> None:
     assert list(path.parent.iterdir()) == [path]
 
 
+def test_thumbnail_set_must_be_boolean(tmp_path: Path, state: State) -> None:
+    path = tmp_path / "state.json"
+    data = asdict(state)
+    next(iter(data["videos"].values()))["thumbnail_set"] = "true"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(FpvError, match="Invalid video record"):
+        load_state(path)
+
+
 def test_replace_failure_preserves_existing_state(
     tmp_path: Path, state: State, monkeypatch: pytest.MonkeyPatch
 ) -> None:

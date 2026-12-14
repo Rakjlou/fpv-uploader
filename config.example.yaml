@@ -8,6 +8,7 @@ state_file: state.json           # overridden by --state
 
 start_index: 25                  # first flight number when the playlist and local state have no numbered videos
 title_template: "Air75II - Flight #{n}"
+thumbnail_title: "Tiny Whoop Sessions"  # thumbnail text, up to 2 lines of 10 characters
 description_template: |
   Music:
   {tracklist}

@@ -1,3 +1,4 @@
+import hashlib
 import math
 
 import numpy as np
@@ -108,6 +109,22 @@ def test_osd_overlay_is_deterministic_and_sized(scenario) -> None:
     assert renderer.render(0) != frame
     assert renderer.render(900) == frame
     assert current.render(900) != frame
+
+
+@pytest.mark.parametrize(
+    ("frame", "digest"),
+    [
+        (0, "c6337fe3efe1b08c5e8daded6110af260b7e6f5be168ee38470b56e609411888"),
+        (310, "ad55f66f237740b46fa0176a71050d917a00d1574fa0cc9ec7ac1a8fda7eed07"),
+        (900, "dfa452d39397e2655bb50e49315ef335f37e47fdb3c590c7acc2e87cc20e1501"),
+    ],
+)
+def test_osd_panel_frame_matches_reference(scenario, frame: int, digest: str) -> None:
+    flights, _ = scenario
+    clock = ClockModel(drift=0.0, offset=10.0)
+    renderer = OverlayRenderer(flights, clock, duration=60.0, style="osd")
+
+    assert hashlib.sha256(renderer.render(frame)).hexdigest() == digest
 
 
 def test_osd_roll_and_pitch_signs() -> None:

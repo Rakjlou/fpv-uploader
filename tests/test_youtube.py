@@ -13,6 +13,7 @@ from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaUploadProgress
+from PIL import Image
 
 from fpv_uploader import youtube
 from fpv_uploader.cli import main
@@ -53,6 +54,9 @@ class FakeResource:
         self.calls.append(kwargs)
         return next(self._requests)
 
+    def set(self, **kwargs: Any) -> FakeRequest:
+        return self.insert(**kwargs)
+
 
 class FakeService:
     def __init__(self, **resources: FakeResource) -> None:
@@ -63,6 +67,9 @@ class FakeService:
 
     def playlistItems(self) -> FakeResource:
         return self._resources["playlist_items"]
+
+    def thumbnails(self) -> FakeResource:
+        return self._resources["thumbnails"]
 
     def playlists(self) -> FakeResource:
         return self._resources["playlists"]
@@ -226,6 +233,49 @@ def test_add_to_playlist_reports_http_errors(status: int, reason: str, message: 
 
     assert request.calls == attempts
     assert sleep.call_count == attempts - 1
+
+
+def test_set_thumbnail_sends_jpeg_and_retries_transient_error(tmp_path: Path) -> None:
+    path = tmp_path / "flight.jpg"
+    Image.new("RGB", (16, 9)).save(path)
+    request = FakeRequest(http_error(503, "backendError"), {})
+    thumbnails = FakeResource(request)
+    sleep = Mock()
+    client = YouTubeClient(FakeService(thumbnails=thumbnails), sleep=sleep)
+
+    client.set_thumbnail("video123", path)
+
+    (call,) = thumbnails.calls
+    assert call["videoId"] == "video123"
+    media = call["media_body"]
+    assert isinstance(media, MediaFileUpload)
+    assert media.mimetype() == "image/jpeg"
+    assert media.stream().name == str(path)
+    assert media.stream().closed
+    assert request.calls == 2
+    sleep.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (http_error(403, "forbidden"), r"refused the custom thumbnail.*www\.youtube\.com/verify"),
+        (http_error(429, "uploadRateLimitExceeded"), "too many thumbnails uploaded recently"),
+        (RefreshError("invalid_grant"), "Run the command again to reauthorize"),
+    ],
+)
+def test_set_thumbnail_reports_errors(tmp_path: Path, error: Exception, message: str) -> None:
+    path = tmp_path / "flight.jpg"
+    Image.new("RGB", (16, 9)).save(path)
+    request = FakeRequest(error)
+    sleep = Mock()
+    client = YouTubeClient(FakeService(thumbnails=FakeResource(request)), sleep=sleep)
+
+    with pytest.raises(FpvError, match=message):
+        client.set_thumbnail("video123", path)
+
+    assert request.calls == 1
+    sleep.assert_not_called()
 
 
 def playlist_item(playlist_id: str, title: str, privacy: str, *, count: int | None = None) -> dict[str, Any]:
