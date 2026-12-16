@@ -1,8 +1,7 @@
 # Flight synchronization review
 
-The archive supports keeping one linear clock per power-on. The global search found
-the correct session alignment in all 13 recordings. The most useful changes were to
-fit both ends of that clock together and check where the evidence comes from.
+The archive supports keeping one linear clock per power-on. Fit both ends of
+that clock together, then verify the timing across the recording.
 
 ## What changed
 
@@ -28,6 +27,15 @@ fit both ends of that clock together and check where the evidence comes from.
    When no local peak qualifies, look for a conflicting peak out to ±1 s in
    10 ms steps. Those extra peaks can only count against the alignment. The
    windows check the result and never refit it.
+5. **Smooth motion.** A broad peak can raise the local median enough to fail
+   the sharpness test. If exactly two windows qualify, both must agree with the
+   clock, be disjoint and span at least half the overlap before the verifier
+   considers more evidence. For each remaining window, compare its strongest
+   peak with the median score sampled every 10 ms across ±1 s. This reuses the
+   scores from step 4 and keeps the same score and sharpness thresholds.
+   A distant winner counts against the clock. In the combined set, the first
+   and last qualifying windows must agree, as must at least three disjoint
+   windows. All the usual residual checks still apply.
 
 Earlier fixes correctly allowed isolated windows to disagree. The old 80% rule
 also allowed a sustained timing change near the end. The render now stops when
@@ -37,7 +45,24 @@ also span at least half the video/log overlap. This limits how far a short clust
 of good measurements can be extrapolated. It does not require continuous motion
 or telemetry through the disarmed gaps.
 
-## Replay results
+## Smooth motion after re-arming
+
+In the 216 s recording from December 16, the first arming lasted 5.4 s,
+below the 6 s minimum for a partial window. Only two windows in the next
+arming passed the local sharpness test. Both still agreed after inserting
+a 150 ms timing jump halfway through the recording. Accepting two windows
+alone would have missed that jump.
+
+The wider comparison verified 25 windows on the original recording, including
+15 disjoint windows. The maximum absolute residual was 32 ms. A smooth flight
+with fewer than two sharp windows still fails verification.
+
+The replay matched all 15 recordings and rejected all 210 mismatched pairs.
+On the December 16 flight, all 24 injected jumps failed verification (75, 150,
+300, 600, 900 and 1200 ms at 50%, 75%, 85% and 90% of the video). Removing a
+random 25% of motion pairs kept the match in all five trials.
+
+## Earlier replay results
 
 Baseline `f0217ef` and the revised solver were compared on the same extracted
 motion and gyro arrays from 13 sessions, 189 logs and about 95 minutes of video.

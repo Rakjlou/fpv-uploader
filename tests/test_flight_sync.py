@@ -1,6 +1,7 @@
 import hashlib
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ from fpv_uploader.console import format_clock
 from fpv_uploader.flightdata import Flight, throttle_lookup
 from fpv_uploader.overlay import H, PANEL, OverlayRenderer
 from fpv_uploader.overlay_osd import roll_pitch
-from fpv_uploader.sync import ClockModel, SyncError, find_clock
+from fpv_uploader.sync import DISTANT_SHIFTS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock
 
 RATE = 800.0
 
@@ -277,6 +278,152 @@ def test_throttle_lookup_matches_firmware_endpoints() -> None:
     assert ys[0] == 1000 and ys[-1] == 2000 and len(ys) == 12
     assert np.all(np.diff(ys) > 0)
     assert throttle_lookup({"thr_mid": "50"}) is None
+
+
+class _ScriptedLogs:
+    """Stand-in for _Logs that returns a scripted score profile per window start (s), as a function of shift."""
+
+    def __init__(self, profiles):
+        self.flights = [SimpleNamespace(start=0.0, end=100.0)]
+        self.profiles = profiles
+
+    def scores(self, a, b, img, flight=None):
+        shifts = WINDOW_SHIFTS if a.shape[0] == len(WINDOW_SHIFTS) else DISTANT_SHIFTS
+        return self.profiles.get(int(round(a[0, 0] - shifts[0])), _flat)(shifts)
+
+
+def _flat(shifts):
+    return np.full(len(shifts), 0.5)
+
+
+def _sharp(centre: float):
+    return lambda s: 0.5 + 2.5 * np.exp(-(((s - centre) / 0.01) ** 2))
+
+
+def _smooth(centre: float):
+    # Peak 2.0, but the local median is high enough that the local sharpness test cannot pass.
+    return lambda s: 0.4 + 1.6 * np.exp(-(((s - centre) / 0.35) ** 2))
+
+
+def _plateau_with_distant_peak(s):
+    return np.where(np.abs(s) <= 0.3, 1.4, 0.4) + 2.0 * np.isclose(s, 0.6)
+
+
+def _scripted_windows(profiles):
+    from fpv_uploader.sync import _window_residuals
+
+    # 60 s of frame pairs every 0.1 s give windows starting at 0, 5, ..., 50 s.
+    t = np.arange(601) / 10
+    return _window_residuals(_ScriptedLogs(profiles), t[:-1], t[1:], np.zeros((3, 600)), ClockModel(0.0, 0.0), 30.0)
+
+
+def test_smooth_flight_with_two_sharp_windows_is_verified_by_the_wider_comparison() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    profiles = {0: _sharp(0.006), 50: _sharp(-0.002)} | {ws: _smooth(0.002) for ws in range(5, 50, 5)}
+    starts, ends, residuals = _scripted_windows(profiles)
+    # Every window is kept, in chronological order, and the sharp ones are unchanged.
+    assert starts == pytest.approx(np.arange(0, 51, 5))
+    assert ends - starts == pytest.approx(10.0)
+    assert residuals == pytest.approx([0.006] + [0.002] * 9 + [-0.002])
+    assert _check_residuals(residuals)[3] == 0
+
+
+@pytest.mark.parametrize(
+    "profiles",
+    [
+        # A single sharp window cannot establish the drift.
+        {0: _sharp(0.0)} | {ws: _smooth(0.0) for ws in range(5, 51, 5)},
+        # Two sharp windows that overlap.
+        {0: _sharp(0.0), 5: _sharp(0.0)} | {ws: _smooth(0.0) for ws in range(10, 51, 5)},
+        # Two sharp windows that cover only a third of the overlap.
+        {0: _sharp(0.0), 10: _sharp(0.0)} | {ws: _smooth(0.0) for ws in range(20, 51, 5)},
+        # An anchor outside MAX_RESIDUAL.
+        {0: _sharp(0.06), 50: _sharp(0.0)} | {ws: _smooth(0.0) for ws in range(5, 50, 5)},
+        # The last qualifying window is not an inlier.
+        {0: _sharp(0.0), 45: _sharp(0.0), 50: _smooth(0.15)} | {ws: _smooth(0.0) for ws in range(5, 45, 5)},
+        # Only two disjoint inliers: windows 0, 5, 45 and 50 overlap in pairs.
+        {0: _sharp(0.0), 50: _sharp(0.0), 5: _smooth(0.0), 45: _smooth(0.0)},
+    ],
+    ids=["one-anchor", "overlapping-anchors", "short-span", "outlier-anchor", "outlier-last", "two-disjoint"],
+)
+def test_smooth_windows_are_ignored_unless_every_guard_passes(profiles) -> None:
+    with pytest.raises(SyncError, match="Could not verify synchronization"):
+        _scripted_windows(profiles)
+
+
+def test_three_sharp_windows_leave_smooth_windows_out() -> None:
+    profiles = {0: _sharp(0.0), 25: _sharp(0.0), 50: _sharp(0.0)} | {ws: _smooth(0.0) for ws in (10, 15, 20, 35, 40)}
+    starts, _, residuals = _scripted_windows(profiles)
+    assert list(starts) == [0, 25, 50] and residuals == pytest.approx(0.0, abs=1e-9)
+
+
+def test_smooth_windows_cannot_hide_a_timing_jump_between_pristine_anchors() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    # Both sharp anchors agree with the clock, but the smooth windows between them are 150 ms off.
+    profiles = {0: _sharp(0.006), 50: _sharp(-0.002)}
+    profiles |= {ws: _smooth(0.002) for ws in range(5, 25, 5)} | {ws: _smooth(0.15) for ws in range(25, 50, 5)}
+    _, _, residuals = _scripted_windows(profiles)
+    assert residuals[-6:-1] == pytest.approx(0.15)
+    with pytest.raises(SyncError, match="Inconsistent synchronization"):
+        _check_residuals(residuals)
+
+
+def test_smooth_windows_keep_distant_winners_as_contradicting_residuals() -> None:
+    from fpv_uploader.sync import _check_residuals
+
+    profiles = {0: _sharp(0.006), 50: _sharp(-0.002), 10: _smooth(0.002), 20: _smooth(0.002)}
+    profiles |= {ws: _plateau_with_distant_peak for ws in (30, 35, 40)}
+    starts, _, residuals = _scripted_windows(profiles)
+    assert list(starts) == [0, 10, 20, 30, 35, 40, 50]
+    assert residuals == pytest.approx([0.006, 0.002, 0.002, 0.6, 0.6, 0.6, -0.002])
+    with pytest.raises(SyncError, match="Inconsistent synchronization"):
+        _check_residuals(residuals)
+
+
+@pytest.mark.filterwarnings("error")
+def test_smooth_shift_ignores_a_peak_when_the_uniform_grid_has_no_finite_score() -> None:
+    from fpv_uploader.sync import _smooth_shift
+
+    local = np.full(len(WINDOW_SHIFTS), np.nan)
+    local[1] = 3.0  # Finite and high, but between the points of the 10 ms grid.
+    assert _smooth_shift(local, np.full(len(DISTANT_SHIFTS), np.nan)) is None
+
+
+def test_find_clock_recovers_smooth_motion_with_two_sharp_bursts() -> None:
+    from fpv_uploader.sync import _Logs
+
+    rng = np.random.default_rng(7)
+    t = np.arange(98, 314, 0.0025)
+
+    def motion(n: int) -> np.ndarray:
+        kernel = np.hanning(n)
+        kernel /= np.linalg.norm(kernel)
+        return np.column_stack([np.convolve(rng.normal(size=len(t)), kernel, "same") for _ in range(3)])
+
+    # Smooth motion with sharp bursts at both ends of the flight.
+    gyro = motion(401) * 80
+    fast = motion(55) * 160
+    burst = (t < 104) | (t > 307)
+    gyro[burst] = fast[burst]
+    flight = SimpleNamespace(t=t, gyro=gyro, start=t[0], end=t[-1])
+
+    times = np.arange(0, 216, 1 / 30)
+    times = times[rng.random(len(times)) > 0.15]
+    actual = times * 1.001977 + 98.02
+    cums = _Logs([flight]).cums[::-1]  # Yaw, pitch, roll for the image dx, dy and rotation.
+    rates = np.column_stack([np.diff(np.interp(actual, t, c)) for c in cums]) * [0.8, -0.6, 0.9]
+    rates += rng.normal(0, 0.15 * abs(rates) + 0.3)
+    flow = np.column_stack([times[:-1], times[1:], rates])
+
+    model = find_clock(flow, [flight], out=lambda _: None)
+    for v in (0, 216):
+        assert model.to_fc(v) == pytest.approx(v * 1.001977 + 98.02, abs=0.005)
+
+    flow[:, :2] += 0.15 * (flow[:, :2] > 108)
+    with pytest.raises(SyncError, match="Inconsistent synchronization"):
+        find_clock(flow, [flight], out=lambda _: None)
 
 
 def test_window_check_drops_isolated_outlier() -> None:

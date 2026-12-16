@@ -36,7 +36,8 @@ WINDOW = 10.0
 WINDOW_STEP = 5.0
 WINDOW_SHIFTS = np.arange(-300, 301, 2) / 1000  # s, corrections to the fitted clock
 DISTANT_SHIFTS = np.r_[-1000:-300:10, 310:1001:10] / 1000  # s, look for larger time jumps
-MIN_WINDOW_SCORE = 1.5         # sum of |r| across the three axes within a window
+ALL_SHIFTS = np.r_[WINDOW_SHIFTS, DISTANT_SHIFTS]  # s, near and distant shifts in the order of np.r_[local, distant]
+MIN_WINDOW_SCORE = 1.5        # sum of |r| across the three axes within a window
 MIN_WINDOW_SHARPNESS = 1.8     # peak score divided by the surrounding median score
 MIN_WINDOWS = 3
 MIN_VERIFIED_SPAN = 0.5        # limit extrapolation to twice the span of agreeing windows
@@ -354,9 +355,49 @@ def _check_residuals(residuals: np.ndarray) -> tuple[float, float, float, int]:
     return bias, std, worst, int((~agreeing).sum())
 
 
-def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel):
-    """Measure local time errors without using the verification windows to fit the clock."""
-    windows = []
+def _smooth_shift(local: np.ndarray, distant: np.ndarray) -> float | None:
+    """Best shift of a window whose motion is too smooth for the local sharpness test, or None.
+
+    Smooth motion gives a broad local peak, so the local median is high and a genuine peak looks flat.
+    Compare it instead with the median over a uniform 10 ms grid across ±1 s. The peak is the larger of the
+    near and distant peaks, so a distant winner stays in the result as a contradicting residual."""
+    grid = np.r_[local[::5], distant]  # WINDOW_SHIFTS has a 2 ms step and DISTANT_SHIFTS a 10 ms step.
+    if not np.isfinite(grid).any():
+        # Without a finite score on the grid, a peak between grid points would pass the absolute test alone.
+        return None
+    scores = np.r_[local, distant]
+    if np.nanmax(scores) > max(MIN_WINDOW_SCORE, MIN_WINDOW_SHARPNESS * np.nanmedian(grid)):
+        return float(ALL_SHIFTS[np.nanargmax(scores)])
+    return None
+
+
+def _smooth_flight_verified(primary: list, windows: list, min_span: float) -> bool:
+    """Decide whether the alternate windows may join exactly two sharp windows.
+
+    Two sharp windows must be disjoint, agree with the clock and span at least `min_span` seconds.
+    A timing jump between two pristine anchors is only visible in the windows between them, so the extra
+    evidence must start and end on an agreeing window and include at least MIN_WINDOWS disjoint agreeing windows.
+    Windows are (start, end, shift) triples, and `windows` is sorted."""
+    (start, end, first), (start2, end2, second) = primary
+    if end > start2 or max(abs(first), abs(second)) > MAX_RESIDUAL:
+        return False
+    if end2 - start < min_span:
+        return False
+    if abs(windows[0][2]) > MAX_RESIDUAL or abs(windows[-1][2]) > MAX_RESIDUAL:
+        return False
+    disjoint, last_end = 0, -np.inf
+    for ws, we, shift in windows:
+        if abs(shift) <= MAX_RESIDUAL and ws >= last_end:
+            disjoint, last_end = disjoint + 1, we
+    return disjoint >= MIN_WINDOWS
+
+
+def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel, min_span: float):
+    """Measure local time errors without using the verification windows to fit the clock.
+
+    `min_span` (s) is the least video time that two sharp windows must span before smooth windows can join them."""
+    primary = []  # (start, end, shift) of windows with a sharp peak, in chronological order
+    extra = []  # (start, end, shift) of smooth windows that pass only the wider comparison
     a, b = clock.to_fc(t0), clock.to_fc(t1)
     for f in logs.flights:
         ws = max(t0[0], clock.to_video(f.start))
@@ -369,18 +410,30 @@ def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel):
                 continue
             # Keep the fitted drift within each window. Using a constant offset can introduce
             # up to 25 ms of error at the edges of a 10 s window at 5 ms/s.
-            shifts = WINDOW_SHIFTS
-            scores = logs.scores(a[win] + shifts[:, None], b[win] + shifts[:, None], img[:, win], f)
-            if not np.isfinite(scores).any():
+            def score(shifts):
+                return logs.scores(a[win] + shifts[:, None], b[win] + shifts[:, None], img[:, win], f)
+
+            local = score(WINDOW_SHIFTS)
+            if not np.isfinite(local).any():
                 continue
-            threshold = max(MIN_WINDOW_SCORE, MIN_WINDOW_SHARPNESS * np.nanmedian(scores))
-            if np.nanmax(scores) <= threshold:
-                # A jump beyond 300 ms can make an otherwise clear stretch of motion disappear
-                # from the local search. These extra peaks can only count against the clock.
-                shifts = DISTANT_SHIFTS
-                scores = logs.scores(a[win] + shifts[:, None], b[win] + shifts[:, None], img[:, win], f)
-            if np.any(scores > threshold):
-                windows.append((t0[win][0], t1[win][-1], shifts[np.nanargmax(scores)]))
+            span = (t0[win][0], t1[win][-1])
+            threshold = max(MIN_WINDOW_SCORE, MIN_WINDOW_SHARPNESS * np.nanmedian(local))
+            if np.nanmax(local) > threshold:
+                primary.append((*span, WINDOW_SHIFTS[np.nanargmax(local)]))
+                continue
+            # A jump beyond 300 ms can make an otherwise clear stretch of motion disappear
+            # from the local search. These extra peaks can only count against the clock.
+            distant = score(DISTANT_SHIFTS)
+            if np.any(distant > threshold):
+                primary.append((*span, DISTANT_SHIFTS[np.nanargmax(distant)]))
+            elif (shift := _smooth_shift(local, distant)) is not None:
+                extra.append((*span, shift))
+    # Smooth motion can leave only two sharp windows. Other windows count only when those two are verified.
+    windows = primary
+    if len(primary) == 2:
+        combined = sorted(primary + extra)
+        if _smooth_flight_verified(primary, combined, min_span):
+            windows = combined
     if len(windows) < MIN_WINDOWS:
         raise SyncError(
             f"Could not verify synchronization. Found {len(windows)} usable 10-second window(s), with {MIN_WINDOWS} "
@@ -402,13 +455,14 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
     clock = _refine(logs, t0, t1, img, seed)
     out(f"    Refined offset: {clock.offset:+.3f} s, drift: {clock.drift * 1e3:+.2f} ms/s")
 
-    starts, ends, residuals = _window_residuals(logs, t0, t1, img, clock)
-    bias, std, worst, outliers = _check_residuals(residuals)
     # Frame pairs rejected for poor flow are still part of the video we will render.
     # A cluster of sharp windows at one end cannot verify drift across the whole overlap.
     start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+    min_span = MIN_VERIFIED_SPAN * (end - start)
+    starts, ends, residuals = _window_residuals(logs, t0, t1, img, clock, min_span)
+    bias, std, worst, outliers = _check_residuals(residuals)
     kept = np.abs(residuals) <= MAX_RESIDUAL
-    if ends[kept].max() - starts[kept].min() < MIN_VERIFIED_SPAN * (end - start):
+    if ends[kept].max() - starts[kept].min() < min_span:
         raise SyncError("Could not verify clock drift. Matching windows cover too little of the flight.")
     out(f"    {len(residuals) - outliers} matching 10-second window(s)"
         + (f" ({outliers} outlier(s) dropped)" if outliers else "")
