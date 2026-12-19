@@ -10,7 +10,9 @@ that clock together, then verify the timing across the recording.
    a frame pair only when its duration and all three motion estimates are usable.
 2. **Global search.** Keep the masked FFT correlation across offsets and drift
    rates. Compare competing clocks at the first usable pair so a nonzero timestamp
-   origin cannot turn a nearby drift rate into a distant rival. The peak ratio
+   origin cannot turn a nearby drift rate into a distant rival. Discount a rival
+   that has less overlap than the winner by the square root of the overlap ratio,
+   because chance correlation grows as the overlap shrinks. The peak ratio
    screens for ambiguity. It cannot establish a match on its own.
 3. **Refinement.** The previous solver adjusted the midpoint offset and drift in
    turn. If motion is concentrated near one end, both adjustments can disturb the
@@ -44,6 +46,14 @@ their residuals have a standard deviation of 20 ms or less. The agreeing windows
 also span at least half the video/log overlap. This limits how far a short cluster
 of good measurements can be extrapolated. It does not require continuous motion
 or telemetry through the disarmed gaps.
+
+## Short overlaps at the edge of the logs
+
+The 350 s recording from December 19 was rejected with a peak ratio of 1.23.
+The best clock aligned 7689 motion pairs and 18 of its 19 windows agreed within
+18 ms. The rival aligned only about 790 pairs at the edge of the logs and had no
+usable window. The overlap discount removes this kind of rival. A rival with as
+much overlap as the winner still counts in full.
 
 ## Smooth motion after re-arming
 

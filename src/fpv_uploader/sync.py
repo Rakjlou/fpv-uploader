@@ -29,7 +29,7 @@ MAX_PAIR_GAP = 0.12            # maximum gap between consecutive frames (s)
 BIN = 0.02                     # global search step (s)
 DRIFTS = np.arange(-0.005, 0.00501, 0.0005)  # tested drift rates (s/s), spanning ±5 ms/s
 MIN_OVERLAP_S = 20.0           # minimum overlap between video and logs for correlation (s)
-MIN_PEAK_RATIO = 1.3           # best peak divided by the best competing peak more than 1 s away
+MIN_PEAK_RATIO = 1.3           # best peak divided by the best competing peak more than 1 s away, discounted by overlap
 MAX_DRIFT = 0.006              # s/s, allow 1 ms/s beyond the coarse search in either direction
 MIN_PAIRS = 40                 # usable frame intervals for an exact correlation
 WINDOW = 10.0
@@ -220,7 +220,8 @@ class _Spectra:
 def _pearson_all_lags(xs: list[np.ndarray], mx: np.ndarray, spectra: _Spectra, n_min: float):
     """Use FFT to sum the absolute Pearson correlations across axes for xs[k] (video) and the gyro at each lag.
 
-    The correlation is c[L] = sum_i u[i] * v[i + L] for L from -(nx - 1) to ny - 1. Return (score[lag], lags)."""
+    The correlation is c[L] = sum_i u[i] * v[i + L] for L from -(nx - 1) to ny - 1.
+    Return (score[lag], overlapping bins[lag], lags)."""
     nx, ny = len(mx), len(spectra.mask)
     size = 1 << int(np.ceil(np.log2(nx + ny)))
     f_my, f_gyro = spectra.get(size)
@@ -240,7 +241,7 @@ def _pearson_all_lags(xs: list[np.ndarray], mx: np.ndarray, spectra: _Spectra, n
             r = (sxy - sx * sy / n) / np.sqrt((sxx - sx * sx / n) * (syy - sy * sy / n))
         r[(n < n_min) | ~np.isfinite(r)] = 0.0
         total += np.abs(r)
-    return total, np.arange(-(nx - 1), ny)
+    return total, n, np.arange(-(nx - 1), ny)
 
 
 def _bin_mean(times, values, start, nbins):
@@ -263,26 +264,31 @@ def _global_search(t0, t1, img, flights: list[Flight]):
         gyro.append(mean * mask)
     spectra = _Spectra(gyro, mask)
     n_min = MIN_OVERLAP_S / BIN * 0.5
-    results = []  # (score[lag], offsets, drift)
+    results = []  # (score[lag], overlapping bins[lag], offsets, drift)
     for drift in DRIFTS:
         centre = (t0 + t1) / 2 * (1 + drift)
         c0 = centre.min()
         nx = int(np.ceil((centre.max() - c0) / BIN)) + 1
         binned = [_bin_mean(centre, axis, c0, nx) for axis in img]
         mx = binned[0][1]
-        score, lags = _pearson_all_lags([mean * mx for mean, _ in binned], mx, spectra, n_min)
-        results.append((score, fc_start + lags * BIN - c0, drift))
-    score, offset, drift = max((float(s.max()), float(o[int(np.argmax(s))]), d) for s, o, d in results)
+        score, n, lags = _pearson_all_lags([mean * mx for mean, _ in binned], mx, spectra, n_min)
+        results.append((score, n, fc_start + lags * BIN - c0, drift))
+    peaks = [(int(np.argmax(s)), s, n, o, d) for s, n, o, d in results]
+    score, offset, drift, overlap = max((float(s[i]), float(o[i]), d, float(n[i])) for i, s, n, o, d in peaks)
     if score <= 0:
         raise SyncError("Too little overlapping motion to synchronize the video and blackbox logs.")
 
     # Compare at the start of the video. A comparison at timestamp zero can mistake a
     # neighbouring drift rate for a rival if the timestamps start far from zero.
+    # The correlation of unrelated motion grows as 1/sqrt(n) when the overlap n shrinks, so a few
+    # seconds at the edge of the logs can score high by chance. Discount a rival that rests on less
+    # overlap than the winner. Never boost one with more: a short winner gets no advantage.
     rival = 0.0
-    for s, o, d in results:
+    for s, n, o, d in results:
         far = np.abs(o - offset + (d - drift) * t0[0]) > 1.0
         if far.any():
-            rival = max(rival, float(s[far].max()))
+            weight = np.sqrt(np.clip(n[far] / overlap, 0, 1))
+            rival = max(rival, float((s[far] * weight).max()))
     return ClockModel(drift, offset), score / rival if rival > 0 else float("inf")
 
 

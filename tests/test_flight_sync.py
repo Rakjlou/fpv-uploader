@@ -134,6 +134,19 @@ def test_find_clock_rejects_repeated_motion(scenario) -> None:
         find_clock(np.vstack([flow, repeat]), flights[:1], out=lambda _: None)
 
 
+def test_find_clock_discounts_rival_with_little_overlap() -> None:
+    rng = np.random.default_rng(5)
+    flight = make_flight(12.3, 164, rng)
+    # The last 25 s resemble the first 25 s. Aligning the start of the video with the end of the log
+    # scores over 1/1.3 of the true clock, but on a fraction of the overlap.
+    n = int(25 * RATE)
+    flight.gyro[-n:] = flight.gyro[:n] + 0.5 * flight.gyro[-n:]
+    flow = make_flow([flight], 0.0019, 12.3, 160, rng)
+    model = find_clock(flow, [flight], out=lambda _: None)
+    for v in (0.0, 160.0):
+        assert model.to_fc(v) == pytest.approx(v * 1.0019 + 12.3, abs=0.012)
+
+
 def test_find_clock_requires_evidence_across_the_overlap(scenario) -> None:
     flights, _ = scenario
     flow = make_flow(flights, 0.0019, 12.3, 160, np.random.default_rng(3))
