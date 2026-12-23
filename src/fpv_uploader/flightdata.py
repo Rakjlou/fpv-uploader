@@ -17,7 +17,7 @@ REQUIRED_FIELDS = ("time", "gyroADC[0]", "gyroADC[1]", "gyroADC[2]")
 class Flight:
     """One log converted to physical quantities. All series use the same indexing as t."""
 
-    t: np.ndarray                     # drone clock (s)
+    t: np.ndarray                     # drone clock, or video time after combining power cycles (s)
     gyro: np.ndarray                  # (n, 3) roll, pitch, and yaw (°/s)
     sticks: np.ndarray | None         # (n, 4) yaw, throttle (0..1), roll, pitch (mode 2), -1..1
     quat: np.ndarray | None           # (n, 3) quaternion x, y, z (body to Earth)
@@ -167,21 +167,27 @@ def _log_key(log: FlightLog) -> str:
     return digest.hexdigest()
 
 
-def load_flights(paths: list[Path], out: Callable[[str], None] = print) -> list[Flight]:
-    """Decode blackbox files in a flight folder, remove duplicates, and check consistency."""
+def load_cycles(paths: list[Path], out: Callable[[str], None] = print) -> list[list[Flight]]:
+    """Keep flash order across clock resets. Separate exports may repeat part or all of a dump."""
     unique: dict[str, FlightLog] = {}
+    orders = []
+    devices = set()
     for path in paths:
         try:
             logs = decode_file(path)
         except BlackboxError as exc:
             raise FpvError(f"{path.name}: {exc}") from exc
+        order = []
         dupes = 0
         for log in logs:
+            devices.add(log.headers.get("DeviceUID"))
             key = _log_key(log)
+            order.append(key)
             if key in unique:
                 dupes += 1
                 continue
             unique[key] = log
+        orders.append(list(dict.fromkeys(order)))
         corrupt = sum(log.corrupt_frames for log in logs)
         note = f", {dupes} duplicate log(s) skipped" if dupes else ""
         note += f", {corrupt} corrupt frame(s) skipped" if corrupt else ""
@@ -189,15 +195,23 @@ def load_flights(paths: list[Path], out: Callable[[str], None] = print) -> list[
 
     if not unique:
         raise FpvError("No usable blackbox logs. The files contain no flight data.")
-    logs = sorted(unique.values(), key=lambda log: int(log.main[0, 1]))
-    devices = {log.headers.get("DeviceUID") for log in logs}
     if len(devices) > 1:
         raise FpvError("The blackbox logs come from multiple drones.")
-    for a, b in zip(logs, logs[1:]):
-        if int(b.main[0, 1]) <= int(a.main[-1, 1]):
-            raise FpvError(
-                "The blackbox logs span multiple power cycles (their clocks "
-                "overlap). Keep only logs from the recorded flight in its flight folder. Erase the "
-                "blackbox flash before each session."
-            )
-    return [to_flight(log) for log in logs]
+
+    # File names cannot establish which clock came first. A complete dump can,
+    # even if individual exports were read before it and removed as duplicates.
+    complete = next((order for order in orders if len(order) == len(unique)), None)
+    keys = complete or sorted(unique, key=lambda key: int(unique[key].main[0, 1]))
+    positions = {key: i for i, key in enumerate(keys)}
+    if any(positions[a] > positions[b] for order in orders for a, b in zip(order, order[1:])):
+        raise FpvError("Cannot establish blackbox log order. Use the original complete flash dump.")
+
+    cycles: list[list[Flight]] = [[]]
+    for key in keys:
+        flight = to_flight(unique[key])
+        if cycles[-1] and flight.start <= cycles[-1][-1].end:
+            if complete is None or not all(devices):
+                raise FpvError("Overlapping blackbox clocks require a complete flash dump with a drone ID.")
+            cycles.append([])
+        cycles[-1].append(flight)
+    return cycles

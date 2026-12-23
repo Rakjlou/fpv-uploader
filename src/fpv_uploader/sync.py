@@ -12,7 +12,7 @@ If any step fails, raise an error to avoid producing a video with unreliable syn
 import subprocess
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from itertools import product
 from pathlib import Path
@@ -59,7 +59,7 @@ class ClockModel:
     def to_fc(self, v: np.ndarray | float) -> np.ndarray | float:
         return v * (1 + self.drift) + self.offset
 
-    def to_video(self, t: float) -> float:
+    def to_video(self, t: np.ndarray | float) -> np.ndarray | float:
         return (t - self.offset) / (1 + self.drift)
 
 
@@ -157,7 +157,7 @@ def _image_rates(flow: np.ndarray):
 
 class _Logs:
     def __init__(self, flights: list[Flight]):
-        # load_flights supplies sorted, non-overlapping logs. Restart the integral at each arming.
+        # Each power cycle has sorted, non-overlapping logs. Restart the integral at each arming.
         self.flights = flights
         self.starts = np.array([f.start for f in flights])
         self.ends = np.array([f.end for f in flights])
@@ -474,3 +474,43 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
         + (f" ({outliers} outlier(s) dropped)" if outliers else "")
         + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
     return clock
+
+
+def synchronize(
+    flow: np.ndarray, cycles: list[list[Flight]], out: Callable[[str], None] = print
+) -> tuple[list[Flight], ClockModel]:
+    """Return all armings on one timeline for both the overlay and chapters.
+
+    Search the full recording independently for every power cycle. Restricting the
+    next search to the remaining video could hide a rival or a conflict in flash order.
+    """
+    if len(cycles) == 1:
+        flights = cycles[0]
+        clock = find_clock(flow, flights, out)
+        start_note = "after" if clock.offset > 0 else "before"
+        out(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
+            f"clock drift {clock.drift * 1e3:+.2f} ms/s")
+        return flights, clock
+
+    aligned = []
+    for i, cycle in enumerate(cycles, 1):
+        label = f"Power cycle {i}/{len(cycles)}"
+        out(f"    {label} ({len(cycle)} arming(s))")
+        try:
+            clock = find_clock(flow, cycle, out)
+        except SyncError as exc:
+            raise SyncError(f"{label}: {exc}") from exc
+
+        # Time zero on the new clock must come after the previous disarm,
+        # even when the armings themselves do not overlap.
+        boot = clock.to_video(0.0)
+        if aligned and boot <= aligned[-1].end:
+            raise SyncError(f"{label}: power-on at {boot:.2f} s conflicts with the previous cycle "
+                            f"ending at {aligned[-1].end:.2f} s.")
+        mapped = [replace(f, t=clock.to_video(f.t)) for f in cycle]
+        if mapped[0].end <= flow[0, 0] or mapped[-1].start >= flow[-1, 1]:
+            raise SyncError(f"{label}: some armings fall outside the recording.")
+        out(f"    Power-on at {boot:+.2f} s, armings from {mapped[0].start:.2f} to {mapped[-1].end:.2f} s")
+        aligned.extend(mapped)
+    # Only the timestamps were transformed. No samples are generated in the gaps.
+    return aligned, ClockModel(0.0, 0.0)

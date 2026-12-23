@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from fpv_uploader.blackbox import BlackboxError, decode_file, decode_log, split_logs
+from fpv_uploader.errors import FpvError
+from fpv_uploader.flightdata import load_cycles
 
 
 def uvb(value: int) -> bytes:
@@ -152,6 +154,42 @@ def test_split_and_deduplicate_files(tmp_path: Path) -> None:
     assert len(split_logs(one + one)) == 2
     assert len(logs) == 2
     assert np.array_equal(logs[0].main, logs[1].main)
+
+
+def test_power_cycles_use_dump_order_even_after_deduplication(tmp_path: Path) -> None:
+    def arming(start: int, device: str = "A") -> bytes:
+        header = (HEADER + f"H DeviceUID:{device}\n").encode()
+        frame = frames(1)[0]
+        return header + b"".join(i_frame(dict(frame, it=k * 4, t=start * 10**6 + k * 1000)) for k in range(2))
+
+    a, b, dump = (tmp_path / name for name in ("a.bbl", "b.bbl", "all.bbl"))
+    a.write_bytes(arming(20))
+    b.write_bytes(arming(10))
+    # Separate exports without overlapping clocks still sort by drone time.
+    assert [f.start for f in load_cycles([a, b])[0]] == [10, 20]
+    dump.write_bytes(arming(10) + arming(20) + arming(11) + arming(30) + arming(5))
+    assert [[f.start for f in cycle] for cycle in load_cycles([a, dump, b])] == [[10, 20], [11, 30], [5]]
+
+    b.write_bytes(arming(11) + arming(20))
+    with pytest.raises(FpvError, match="log order"):
+        load_cycles([dump, b])
+
+    b.write_bytes(arming(20, "B"))
+    with pytest.raises(FpvError, match="multiple drones"):
+        load_cycles([a, b])  # Identical samples from different devices.
+
+
+def test_overlapping_exports_require_known_order_and_device(tmp_path: Path) -> None:
+    first, second = build_log(8)[0], build_log(9)[0]
+    a, b = tmp_path / "a.bbl", tmp_path / "b.bbl"
+    header = (HEADER + "H DeviceUID:A\n").encode()
+    a.write_bytes(first.replace(HEADER.encode(), header))
+    b.write_bytes(second.replace(HEADER.encode(), header))
+    with pytest.raises(FpvError, match="complete flash dump"):
+        load_cycles([a, b])
+    a.write_bytes(first + second)
+    with pytest.raises(FpvError, match="drone ID"):
+        load_cycles([a])
 
 
 def test_corrupt_bytes_resynchronise_on_next_i_frame() -> None:

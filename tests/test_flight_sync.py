@@ -10,9 +10,9 @@ from fpv_uploader import overlay_osd
 from fpv_uploader.chapters import build_chapters, format_chapters
 from fpv_uploader.console import format_clock
 from fpv_uploader.flightdata import Flight, throttle_lookup
-from fpv_uploader.overlay import H, PANEL, OverlayRenderer
+from fpv_uploader.overlay import FPS, H, PANEL, TRAIL, OverlayRenderer
 from fpv_uploader.overlay_osd import roll_pitch
-from fpv_uploader.sync import DISTANT_SHIFTS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock
+from fpv_uploader.sync import DISTANT_SHIFTS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock, synchronize
 
 RATE = 800.0
 
@@ -92,6 +92,57 @@ def test_find_clock_recovers_drift_with_uneven_motion() -> None:
 
     for v in (15.0, duration):
         assert model.to_fc(v) == pytest.approx(v * (1 + drift) + offset, abs=0.012)
+
+
+def test_synchronize_across_reboots_and_disarmed_gaps() -> None:
+    rng = np.random.default_rng(42)
+    cycles = [[make_flight(10, 30, rng), make_flight(75, 12, rng)],
+              [make_flight(10, 30, rng)], [make_flight(10, 30, rng)]]
+    boots = [-5.5, 85.5, 130.5]
+    drifts = [0.002, -0.003, 0.001]
+    rows = []
+    for cycle, boot, drift in zip(cycles, boots, drifts):
+        flow = make_flow(cycle, drift, 0, 90 if boot < 0 else 44, rng)
+        flow[:, :2] += boot
+        rows.append(flow[flow[:, 0] >= 0])
+    flow = np.vstack(rows)
+    flights, clock = synchronize(flow, cycles)
+
+    assert [f.start for cycle in cycles for f in cycle] == [10, 75, 10, 10]
+    for cycle, boot, drift in zip(cycles, boots, drifts):
+        for original in cycle:
+            mapped = next(f for f in flights if f.gyro is original.gyro)
+            assert clock.to_video(mapped.t) == pytest.approx(boot + original.t / (1 + drift), abs=0.012)
+    chapters = build_chapters(flights, clock, 175, "Intro", str)
+    assert [s for s, _ in chapters] == [0, 69, 95, 140]
+    renderer = OverlayRenderer(flights, clock, 175, style="osd")
+    for second in (15, 75, 100, 150):
+        assert renderer.covered[TRAIL + second * FPS]
+    for second in (50, 88, 132, 172):
+        assert not renderer.covered[TRAIL + second * FPS]
+        assert np.isnan(renderer.data["volts"][TRAIL + second * FPS])
+
+    with pytest.raises(SyncError, match="conflicts"):
+        synchronize(flow, [cycles[1], cycles[0]])
+    with pytest.raises(SyncError, match="Power cycle 2/2"):
+        synchronize(flow, [cycles[0], [make_flight(10, 30, rng)]])
+
+
+def test_reboot_must_follow_previous_disarm_even_if_armings_do_not_overlap(monkeypatch, scenario) -> None:
+    flights, _ = scenario
+    # First arming ends at video second 60. Second starts at 75, but boot would be at 55.
+    clocks = iter([ClockModel(0, 0), ClockModel(0, -55)])
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: next(clocks))
+    with pytest.raises(SyncError, match="conflicts"):
+        synchronize(np.array([[0, 150]]), [flights[:1], flights[:1]])
+
+
+def test_synchronize_rejects_armings_outside_recording(monkeypatch, scenario) -> None:
+    flights, _ = scenario
+    clocks = iter([ClockModel(0, 0), ClockModel(0, -70)])
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: next(clocks))
+    with pytest.raises(SyncError, match="outside the recording"):
+        synchronize(np.array([[0, 140]]), [flights[:1], flights[:2]])
 
 
 def test_short_clip_can_recover_from_poor_coarse_drift() -> None:

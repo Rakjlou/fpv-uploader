@@ -4,10 +4,10 @@ from pathlib import Path
 
 from fpv_uploader.config import Config
 from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import load_flights
+from fpv_uploader.flightdata import load_cycles
 from fpv_uploader.media import resolve_binaries
 from fpv_uploader.sources import discover
-from fpv_uploader.sync import SyncError, compute_flow, find_clock, video_frame_times
+from fpv_uploader.sync import SyncError, compute_flow, synchronize, video_frame_times
 
 
 def main() -> int:
@@ -35,9 +35,9 @@ def main() -> int:
     matched = rejected = comparisons = 0
     for source in sessions:
         print(f"Checking {source.video}", flush=True)
-        flights = load_flights(source.logs)
+        cycles = load_cycles(source.logs)
         try:
-            find_clock(flows[source.video], flights)
+            synchronize(flows[source.video], cycles)
         except SyncError as exc:
             print(f"  FAILED to match {source.video} to its logs. {exc}")
         else:
@@ -48,7 +48,7 @@ def main() -> int:
                     continue
                 comparisons += 1
                 try:
-                    find_clock(flow, flights, out=lambda _: None)
+                    synchronize(flow, cycles, out=lambda _: None)
                 except SyncError:
                     rejected += 1
                 else:

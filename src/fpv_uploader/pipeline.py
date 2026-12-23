@@ -76,24 +76,21 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     """Decode the logs, synchronize the video, and prepare the telemetry panels and chapters."""
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
     from .chapters import build_chapters, format_chapters
-    from .flightdata import load_flights
+    from .flightdata import load_cycles
     from .overlay import FPS, OverlayRenderer
-    from .sync import compute_flow, find_clock, video_frame_times
+    from .sync import compute_flow, synchronize, video_frame_times
 
     out(f"  {len(source.logs)} blackbox log file(s)")
-    flights = load_flights(source.logs, out=out)
-    armed = sum(flight.duration for flight in flights)
-    out(f"    {len(flights)} flight(s), {armed:.0f} s armed")
+    cycles = load_cycles(source.logs, out=out)
+    armed = sum(flight.duration for cycle in cycles for flight in cycle)
+    out(f"    {sum(map(len, cycles))} flight(s), {armed:.0f} s armed")
 
     out("  Synchronizing video with blackbox logs")
     pts = video_frame_times(ffprobe, source.video)
     missing = round(duration * FPS) - len(pts)
     out(f"    {len(pts)} frame(s) present" + (f" ({missing} missing)" if missing > 0 else ""))
     flow = compute_flow(ffmpeg, source.video, pts, progress("Optical flow", "frames") if progress else None)
-    clock = find_clock(flow, flights, out=out)
-    start_note = "after" if clock.offset > 0 else "before"
-    out(f"    → Video started {abs(clock.offset):.2f} s {start_note} the drone powered on, "
-        f"clock drift {clock.drift * 1e3:+.2f} ms/s")
+    flights, clock = synchronize(flow, cycles, out)
 
     renderer = OverlayRenderer(flights, clock, duration, style=cfg.overlay_style)
     covered = renderer.covered_frames() / max(1, renderer.n_frames)

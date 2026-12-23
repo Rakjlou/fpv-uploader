@@ -3,6 +3,45 @@
 The archive supports keeping one linear clock per power-on. Fit both ends of
 that clock together, then verify the timing across the recording.
 
+## Power loss during a recording
+
+Read the armings in flash order before sorting anything by time. A new log
+that starts at or before the previous log ends begins a candidate power cycle.
+A long interval with increasing timestamps stays on the same clock. A reset
+that leaves no reversal in the timestamps cannot be identified this way.
+
+For multiple cycles, one file must contain all unique logs in order, and all
+logs must identify the same drone. Individual exports can duplicate parts of
+that file. Conflicting orders stop processing. Separate files with no complete
+dump can still supply an ordinary flight with non-overlapping logs.
+
+Search the **full video** for each cycle with the usual thresholds. A match
+must survive comparison with other possible positions, including positions
+already used by another cycle. Each arming must intersect the recording and
+the estimated power-on of each subsequent cycle must follow the end of the
+previous cycle. If any check fails, stop before rendering. For accepted cycles,
+convert sample times to video seconds for both telemetry and chapters. Keep
+gaps empty. The method assumes continuous DVR timing within each cycle.
+
+The 510 s recording from December 20 had 14 armings. The controller clock
+went from 272.216 s to 13.283 s between armings 5 and 6. The estimated second
+power-on was 263.41 s into the video, after the previous disarm at 262.62 s.
+
+| Cycle | Armings | First to last sample in video (s) | Drift (ms/s) | Matching windows | Max absolute residual |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 1 | 5 | 2.34–262.62 | +1.73 | 10/10 | 18 ms |
+| 2 | 9 | 276.67–507.84 | +1.83 | 14/14 | 30 ms |
+
+These residuals measure local agreement with the fitted clocks. They do
+not identify the electrical cause of the restart or prove that every short
+arming has enough motion for an independent match.
+
+As a separate check on this recording, scoring each whole arming over
+the same ±1 s shift grid gave a maximum absolute correction of 22 ms
+across the 14 armings. Neither cycle matched the previous recording
+(peak ratios 1.04 and 1.01). The previous logs also failed against this
+video (1.05). The threshold remained 1.30.
+
 ## What changed
 
 1. **Frame timing.** Use the first recorded frame as time zero for the overlay,

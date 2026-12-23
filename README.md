@@ -103,7 +103,10 @@ A red light pulses on the camera of the drone in the two ATTITUDE views to show 
 Set `overlay_style: current` for the previous flat panels with a 3D drone.
 
 The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
-All logs must come from one power-on of the drone.
+If the drone restarts during a recording, keep the complete blackbox flash dump in the flight folder.
+The tool uses the order of the logs to detect clock resets. It checks each power cycle against the full video.
+All cycles must match in order. A short cycle with too little movement can prevent the render.
+The video keeps its full duration, including gaps between armings.
 If the synchronization is not certain, the tool stops with an error and makes no video. It never guesses.
 See the [synchronization review](docs/synchronization.md) for test results and how to check past flights.
 
