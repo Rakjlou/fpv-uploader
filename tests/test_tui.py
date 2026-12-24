@@ -1,257 +1,658 @@
-"""Drive the menu with Textual's Pilot and harmless Python child processes."""
+"""Exercise the station against a temporary library and replace device and YouTube boundaries."""
 
 import asyncio
-import sys
-from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 
 import pytest
-from textual.pilot import Pilot
-from textual.widgets import Button, Log, Static
+from PIL import Image
 
-from fpv_uploader import cli, msp, tui
+from fpv_uploader import cli, importer, link, msp, pipeline, youtube
+from fpv_uploader.config import load_config
+from fpv_uploader.errors import FpvError
+from fpv_uploader.render_sidecar import RenderTrack, save_sidecar
+from fpv_uploader.state import VideoRecord, save_state
+from fpv_uploader.sync import SyncError
+from fpv_uploader.tui.app import import_caption
+from fpv_uploader.tui.station import Station
 
-TASK_TIMEOUT_SECONDS = 5
+TIMEOUT = 4
+
+
+class Rig:
+    def __init__(self, path, monkeypatch):
+        self.config = path / "settings.yaml"
+        self.config.write_text("playlist_id: flights\n", encoding="utf-8")
+        self.cfg = load_config(self.config)
+        self.cfg.videos_dir.mkdir()
+        self.card = path / "card"
+        self.card.mkdir()
+        self.paths = [self.clip("PICT1.AVI")]
+        self.card_scans = 0
+        self.ports, self.probes = ["COM5"], []
+        self.saved = set()
+        self.imports, self.renders, self.uploads, self.resumes = [], [], [], []
+        self.titles = []
+        self.time = 10.0
+        self.busy = False
+        self.auth = True
+        self.station = Station(self.config, clock=lambda: self.time)
+
+        def probe(port):
+            self.probes.append(port)
+            if self.busy:
+                raise msp.PortBusy("Device busy")
+            return "BTFL", msp.FlashSummary(True, True, 16_000_000, 10_000_000)
+
+        monkeypatch.setattr(msp, "stm32_ports", lambda: self.ports[:])
+        monkeypatch.setattr(importer, "probe_drone", probe)
+        monkeypatch.setattr(importer, "find_dvr_videos", self.list_card)
+        monkeypatch.setattr(importer, "already_imported", lambda cfg, p, **kw: p in self.saved)
+        monkeypatch.setattr(importer, "run_import", self.copy)
+        monkeypatch.setattr(pipeline, "render_tracks", lambda cfg, out: [])
+        monkeypatch.setattr(pipeline, "render_source", self.render)
+        monkeypatch.setattr(pipeline, "_write_thumbnail", self.thumbnail)
+        monkeypatch.setattr(pipeline, "publish_source", self.publish)
+        monkeypatch.setattr("fpv_uploader.media.resolve_ffprobe", lambda _: Path("stub-ffprobe"))
+        monkeypatch.setattr("fpv_uploader.media.resolve_binaries", lambda _: (Path("stub-ffmpeg"), Path("stub-ffprobe")))
+        monkeypatch.setattr("fpv_uploader.media.video_duration", lambda *_: 75.0)
+        monkeypatch.setattr(youtube, "authorization", lambda _: "ready" if self.auth else "authorization needed")
+        monkeypatch.setattr(youtube, "connect", self.connect)
+
+    def clip(self, name):
+        path = self.card / name
+        path.write_text(name, encoding="utf-8")
+        return path
+
+    def list_card(self, cfg, card=None):
+        self.card_scans += 1
+        if not self.card:
+            raise FpvError("No DVR SD card detected.")
+        return self.card, [p for p in self.paths if p.exists()]
+
+    def copy(self, cfg, *, videos, status, progress, **options):
+        self.imports.append(options | {"videos": videos})
+        folder = cfg.videos_dir / "flight"
+        folder.mkdir(exist_ok=True)
+        for device in importer.Device:
+            if device == importer.Device.DRONE and options["no_blackbox"]:
+                break
+            status(device, importer.Phase.COPYING)
+            progress(device)(8, 8)
+            status(device, importer.Phase.VERIFIED)
+        for p in videos:
+            (folder / p.name).write_bytes(p.read_bytes())
+            self.saved.add(p)
+        with_logs = not options["no_blackbox"]
+        if with_logs:
+            (folder / "blackbox.bbl").touch()
+        status(importer.Device.CARD, importer.Phase.SAFE)
+        if with_logs:
+            status(importer.Device.DRONE, importer.Phase.SAFE)
+        return importer.ImportResult(folder, with_logs and len(videos) > 1)
+
+    def render(self, cfg, item, digest, *, observer, thumbnail_index=None, **options):
+        self.renders.append((cfg, item))
+        observer.stage("FRAMES" if item.logs else "COPY")
+        if item.logs:
+            observer.progress(10, 10)
+        observer.stage("VERIFY")
+        output = pipeline.render_path(cfg, item.output_name)
+        output.parent.mkdir(exist_ok=True)
+        output.write_bytes(b"verified MOV")
+        sidecar = save_sidecar(output, cfg, digest, tracks=[RenderTrack("stub", "Test Track", "Test Artist")],
+                               audio_cursor=0, chapters="", output_duration=75, timeline=None)
+        if thumbnail_index is not None:
+            observer.stage("THUMBNAIL")
+            self.thumbnail(cfg, item, output, thumbnail_index, sidecar, None)
+        return sidecar
+
+    @staticmethod
+    def thumbnail(cfg, source, rendered, index, sidecar, binaries):
+        Image.new("RGB", (16, 9), "#608858").save(pipeline.thumbnail_path(rendered))
+
+    def connect(self, cfg, *, interactive=False):
+        if interactive:
+            self.auth = True
+        assert self.auth
+        return self
+
+    def channel_title(self):
+        return "Test Pilot"
+
+    def list_my_playlists(self):
+        return [{"id": "flights", "title": "Test Flights"}]
+
+    def playlist_titles(self, playlist):
+        assert playlist == "flights"
+        return self.titles
+
+    def publish(self, cfg, item, digest, *, state, state_path, privacy, preview, sidecar, observer, **kw):
+        if record := state.videos.get(digest):
+            self.resumes.append(record.pending)
+        else:
+            index = pipeline.preview_publish(cfg, sidecar, self.titles, state).index
+            if index != preview.index:
+                raise pipeline.StalePublishPreview(f"Flight number changed from {preview.index} to {index}.")
+            observer.stage("UPLOAD")
+            self.uploads.append((privacy, preview))
+            observer.progress(12, 12)
+            record = VideoRecord(item.relative, index, preview.title, "uploaded", None, [], "")
+            state.videos[digest] = record
+            save_state(state_path, state)
+        observer.stage("THUMBNAIL")
+        record.thumbnail_set = True
+        observer.stage("PLAYLIST")
+        record.playlist_item_id = "entry"
+        save_state(state_path, state)
+        item.video.unlink()
+        for suffix in (".mov", ".jpg", ".json"):
+            pipeline.render_path(cfg, item.output_name).with_suffix(suffix).unlink(missing_ok=True)
+        return record
+
+    def pump(self):
+        """Join only work that was submitted, then drain its events. No wall-clock polling."""
+        for _ in range(30):
+            self.station.tick()
+            futures = tuple(self.station.working.values())
+            if not futures:
+                return
+            for future in futures:
+                future.result(TIMEOUT)
+        pytest.fail("Station did not settle")
+
+    def poll(self):
+        self.time += 1
+        self.pump()
+
+    def ready(self):
+        self.station.start()
+        self.pump()
+        return self.station
+
+    def rendered(self):
+        s = self.ready()
+        s.start_import()
+        self.pump()
+        r = s.recordings[0]
+        s.prepare_publish(r)
+        self.pump()
+        return s.get(r.name)
 
 
 @pytest.fixture
-def local_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    config = tmp_path / "config.yaml"
-    config.write_text("{}", encoding="utf-8")
-    videos = tmp_path / "videos"
-    videos.mkdir()
-    (videos / "PICT0001.AVI").touch()
-    monkeypatch.setattr(msp, "stm32_ports", lambda: [])
-    monkeypatch.setattr(tui.importer, "find_dvr_videos", lambda cfg: (tmp_path / "card", []))
-    return config
+def rig(tmp_path, monkeypatch):
+    instance = Rig(tmp_path, monkeypatch)
+    yield instance
+    instance.station.close()
 
 
-def test_cli_args(tmp_path: Path) -> None:
-    action = "render"
-    config = tmp_path / "custom config.yaml"
-    assert tui.cli_args(action, config) == [
-        sys.executable, "-u", "-m", "fpv_uploader.cli", *tui.TASKS[action][1], "--config", str(config),
-    ]
+def test_polling_port_busy_and_unplug(rig):
+    rig.busy = True
+    s = rig.ready()
+    assert s.drone.detail == "Port in use. Close Betaflight Configurator."
+    rig.busy = False
+    for _ in range(3):
+        rig.poll()
+    assert rig.probes == ["COM5"]
+    rig.poll()
+    assert rig.probes == ["COM5", "COM5"]
+    assert s.drone.identity == "BTFL" and s.flash_total == 16_000_000
+    for _ in range(3):
+        rig.poll()
+    assert len(rig.probes) == 2
+    rig.ports.clear()
+    rig.card = None
+    rig.poll()
+    assert s.drone.lamp == s.card.lamp == "absent"
+    assert not s.can_import and import_caption(s, s.plan) == "INSERT THE DVR CARD"
 
 
-def _app(
-    config: Path, script: str = "print('Test output')"
-) -> tuple[tui.FpvUploaderApp, list[list[str]]]:
-    commands = []
+def test_selection_and_exact_erase_plan(rig):
+    rig.paths += [rig.clip("PICT2.AVI"), rig.clip("PICT3.AVI")]
+    rig.saved.add(rig.paths[-1])
+    s = rig.ready()
+    assert [c.selected for c in s.clips] == [True, True, False]
+    assert import_caption(s, s.plan) == "IMPORT 2 CLIPS + BLACKBOX\nERASE COPIED CLIPS + FLASH"
+    s.clips[1].selected = False
+    shown = s.plan
+    assert import_caption(s, shown) == "IMPORT 1 CLIP + BLACKBOX\nERASE COPIED CLIPS · KEEP FLASH"
+    rig.saved.add(rig.paths[1])
+    s._card_revision += 1
+    rig.poll()
+    assert s.plan.erase_flash and not s.start_import(shown)
+    assert not rig.imports
+    s.erase = False
+    assert import_caption(s, s.plan).endswith("KEEP ORIGINALS")
+    rig.ports.clear()
+    rig.poll()
+    assert import_caption(s, s.plan) == "IMPORT 1 CLIP WITHOUT BLACKBOX\nKEEP ORIGINALS"
+    s.start_import()
+    rig.pump()
+    options = rig.imports[0]
+    assert options["no_blackbox"] and options["keep"] and options["videos"] == rig.paths[:1]
 
-    def command_for(action: str, config_path: Path) -> list[str]:
-        commands.append([*tui.TASKS[action][1], "--config", str(config_path)])
-        return [sys.executable, "-u", "-c", script]
 
-    return tui.FpvUploaderApp(config, command_for), commands
+def test_import_handoff_and_real_jpeg(rig):
+    s = rig.ready()
+    s.start_import()
+    rig.pump()
+    assert s.import_job.done and s.card.lamp == s.drone.lamp == "safe"
+    r = s.recordings[0]
+    assert r.status == "Rendered" and r.image.size == (16, 9)
+    assert s.import_job.folders == (r.source.folder,)
+    assert [step.name for step in r.render.steps] == ["PREPARE", "FRAMES", "VERIFY", "THUMBNAIL"]
 
 
-async def _wait_until(pilot: Pilot[None], condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(TASK_TIMEOUT_SECONDS):
+def test_import_failure_retry_with_no_probe_during_import(rig, monkeypatch):
+    s = rig.ready()
+    entered, release = Event(), Event()
+
+    def fail(cfg, **options):
+        options["status"](importer.Device.CARD, importer.Phase.COPYING)
+        entered.set()
+        assert release.wait(TIMEOUT)
+        raise importer.ImportFailure("Card copy disconnected.")
+
+    monkeypatch.setattr(importer, "run_import", fail)
+    scans = rig.card_scans
+    s.start_import()
+    try:
+        assert entered.wait(TIMEOUT)
+        s.tick()
+        assert s.card.lamp == "busy"
+        rig.ports[:] = ["COM6"]
+        rig.time += 1
+        s.tick()
+        s.working["poll"].result(TIMEOUT)
+        s.tick()
+        assert rig.probes == ["COM5"] and rig.card_scans == scans
+    finally:
+        release.set()
+    rig.pump()
+    assert s.import_job.error == "Card copy disconnected. Nothing was erased."
+    monkeypatch.setattr(importer, "run_import", rig.copy)
+    assert s.start_import()
+    rig.pump()
+    assert s.import_job.done and not s.import_job.error
+
+
+def test_import_erase_refuses_cancel_before_worker_message_is_drained(rig, monkeypatch):
+    s = rig.ready()
+    entered, release = Event(), Event()
+
+    def erase(cfg, **options):
+        options["status"](importer.Device.CARD, importer.Phase.ERASING)
+        entered.set()
+        assert release.wait(TIMEOUT)
+        return rig.copy(cfg, **options)
+
+    monkeypatch.setattr(importer, "run_import", erase)
+    s.start_import()
+    try:
+        assert entered.wait(TIMEOUT)
+        assert not s.request_shutdown()
+        assert not s.stop_import()
+        assert not s.import_job.cancelled.is_set()
+    finally:
+        release.set()
+    rig.pump()
+
+
+def test_render_sync_failure_and_stop(rig, monkeypatch):
+    s = rig.ready()
+    s.auto_render = False
+    s.start_import()
+    rig.pump()
+    r = s.recordings[0]
+    monkeypatch.setattr(pipeline, "render_source", lambda *a, **k: (_ for _ in ()).throw(SyncError("Sync failed.")))
+    s.start_render([r])
+    rig.pump()
+    r = s.get(r.name)
+    assert r.status == "Failed" and r.sync_failed and s.can_link(r)
+    entered, release = Event(), Event()
+
+    def stoppable(cfg, item, digest, *, observer, **opts):
+        assert cfg.overlay_style == "off" and not item.logs
+        entered.set()
+        assert release.wait(TIMEOUT)
+        observer.check()
+        pytest.fail("Render continued after Stop")
+
+    monkeypatch.setattr(pipeline, "render_source", stoppable)
+    r.panels = "Off"
+    s.start_render([r])
+    s.tick()
+    try:
+        assert entered.wait(TIMEOUT)
+        s.stop_render()
+    finally:
+        release.set()
+    rig.pump()
+    assert s.get(r.name).render.error == "Stopped."
+
+
+def test_link_and_undo(rig, monkeypatch):
+    rig.paths += [rig.clip("PICT2.AVI")]
+    s = rig.ready()
+    s.start_import()
+    rig.pump()
+    row = s.recordings[0]
+    assert s.import_job.folders == (row.folder,) and row.status == "Link logs"
+    monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
+        [link.VideoInfo(folder / p.name, 75.0) for p in rig.paths],
+        [link.LogInfo(1, 1, 12, .5), link.LogInfo(2, 1, 20, .7), link.LogInfo(3, 2, 21, None)],
+    ))
+    applied = []
+    def apply(cfg, folder, mapping):
+        applied.append(mapping)
+        folders = []
+        for name, _ in mapping:
+            target = folder.with_name(name.removesuffix(".AVI"))
+            target.mkdir()
+            (folder / name).rename(target / name)
+            folders.append(target)
+        (folder / "blackbox.bbl").unlink()
+        folder.rmdir()
+        return link.LinkResult(folders, cfg.done_dir, [3])
+
+    monkeypatch.setattr(link, "apply_links", apply)
+    s.inspect_links(row)
+    rig.pump()
+    assert s.links.mapping == [("PICT1.AVI", []), ("PICT2.AVI", [])]
+    s.links.assign("boot-1", 1)
+    s.links.assign("1", 0)
+    s.links.undo_assignment()
+    s.links.assign("3", 2)
+    s.accept_links()
+    rig.pump()
+    assert applied == [[("PICT1.AVI", [1, 2]), ("PICT2.AVI", [3])]]
+    assert s.import_job.folders == tuple(r.source.folder for r in s.recordings)
+    assert all(r.status == "Rendered" for r in s.recordings)
+
+
+def test_resume_after_restart_without_second_upload(rig, monkeypatch):
+    r = rig.rendered()
+    s = rig.station
+
+    def fail(cfg, item, digest, *, state, state_path, preview, **kwargs):
+        rig.uploads.append(("public", preview))
+        state.videos[digest] = VideoRecord(item.relative, preview.index, preview.title, "uploaded", None, [], "")
+        save_state(state_path, state)
+        raise FpvError("Thumbnail rejected.")
+
+    monkeypatch.setattr(pipeline, "publish_source", fail)
+    s.start_publish(r)
+    rig.pump()
+    assert s.get(r.name).pending == "thumbnail"
+    s.close()
+    rig.station = Station(rig.config, clock=lambda: rig.time)
+    s = rig.ready()
+    assert s.get(r.name).status == "Resume"
+    monkeypatch.setattr(pipeline, "publish_source", rig.publish)
+    s.start_publish(s.get(r.name))
+    rig.pump()
+    assert len(rig.uploads) == 1 and rig.resumes == ["thumbnail"]
+    assert s.get(r.name).link == "https://youtu.be/uploaded"
+
+
+def test_changed_number_keeps_edits_without_sending(rig):
+    r = rig.rendered()
+    s = rig.station
+    r.title, r.description = "My title #25", "My description"
+    rig.titles = ["Air75II - Flight #27"]
+    s.start_publish(r)
+    rig.pump()
+    r = s.get(r.name)
+    assert not rig.uploads and r.number == 28 and r.review_number == 25
+    assert (s.text(r, True), s.text(r, False)) == ("My title #25", "My description")
+    assert any("Flight number changed from 25 to 28" in event for event in s.events)
+
+
+def test_workers_can_run_together_on_different_recordings(rig, monkeypatch):
+    publishing = rig.rendered()
+    s = rig.station
+    (rig.cfg.videos_dir / "PICT9.AVI").write_bytes(b"second recording")
+    s.reload()
+    rig.pump()
+    rendering = s.get("PICT9.AVI")
+    s.reset_import()
+    s.auto_render = False
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    rig.poll()
+    entered = {name: Event() for name in ("import", "render", "publish")}
+    release = Event()
+
+    def held(name, operation):
+        def work(*args, **kwargs):
+            entered[name].set()
+            assert release.wait(TIMEOUT)
+            return operation(*args, **kwargs)
+        return work
+
+    monkeypatch.setattr(importer, "run_import", held("import", rig.copy))
+    monkeypatch.setattr(pipeline, "render_source", held("render", rig.render))
+    monkeypatch.setattr(pipeline, "publish_source", held("publish", rig.publish))
+    try:
+        s.start_publish(publishing)
+        s.start_render([publishing, rendering])
+        s.start_import()
+        s.tick()
+        assert all(gate.wait(TIMEOUT) for gate in entered.values())
+        assert publishing.status == "Publishing" and rendering.status == "Rendering"
+        assert not s.can_import and not s.can_publish(rendering)
+    finally:
+        release.set()
+    rig.pump()
+    assert s.get(rendering.name).status == "Rendered"
+    assert s.get(publishing.name).status == "Published"
+
+
+def test_reload_caches_digest_and_reports_bad_folder(rig, monkeypatch):
+    from fpv_uploader.state import file_sha256
+
+    video = rig.cfg.videos_dir / "PICT9.AVI"
+    video.write_bytes(b"first edit")
+    bad = rig.cfg.videos_dir / "broken"
+    bad.mkdir()
+    (bad / "blackbox.bbl").touch()
+    digests = []
+    hashing, release = Event(), Event()
+
+    def hash_video(path):
+        hashing.set()
+        assert release.wait(TIMEOUT)
+        digests.append(path)
+        return file_sha256(path)
+
+    monkeypatch.setattr("fpv_uploader.tui.station.file_sha256", hash_video)
+    s = rig.station
+    s.start()
+    s.tick()
+    try:
+        assert hashing.wait(TIMEOUT)
+        s.tick()
+        for name in ("account", "poll"):
+            if future := s.working.get(name):
+                future.result(TIMEOUT)
+        s.tick()
+        assert s.cfg == rig.cfg and s.state.audio_cursor == 0
+        assert s.authorized and s.card_root == rig.card and not s.recordings
+    finally:
+        release.set()
+    rig.pump()
+    assert s.get(video.name).status == "Ready"
+    assert "no video" in s.get(bad.name).problem
+
+    renamed = video.with_name("PICT8.AVI")
+    video.rename(renamed)
+    revision = s._card_revision
+    s.change_config(trim_idle=False)
+    rig.poll()
+    assert s._card_revision == revision and s.get(renamed.name).status == "Ready"
+    assert digests == [video]
+    renamed.write_bytes(b"longer second edit")
+    s.reload()
+    rig.pump()
+    assert digests == [video, renamed]
+
+
+def test_sign_in_enables_preview_and_loads_account_playlists(rig):
+    rig.auth = False
+    r = rig.rendered()
+    s = rig.station
+    assert not s.authorized and r.preview is None
+    s.account(sign_in=True)
+    rig.pump()
+    s.prepare_publish(r)
+    rig.pump()
+    assert s.youtube.identity == "Test Pilot"
+    assert s.playlists == {"flights": "Test Flights"}
+    assert r.number == 25
+
+
+def test_config_import_default_applies_to_cli_and_station(rig, monkeypatch):
+    keep = []
+    monkeypatch.setattr(importer, "run_import", lambda cfg, **options: (
+        keep.append(options["keep"]) or importer.ImportResult(cfg.videos_dir, False)))
+    s = rig.ready()
+    assert s.erase
+    s.change_config(import_erase=False, overlay_style="off")
+    rig.pump()
+    assert not s.erase and s.panels_for() == "Off"
+    args = ["import", "--config", str(rig.config)]
+    assert cli.main(args) == 0
+    s.change_config(import_erase=True)
+    rig.pump()
+    assert cli.main(args + ["--keep"]) == 0
+    assert cli.main(args) == 0
+    assert keep == [True, True, False]
+
+
+def test_cli_opens_the_station(rig, monkeypatch):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    launched = []
+    monkeypatch.setattr(FpvUploaderApp, "run", lambda app: launched.append(app.config_path))
+    assert cli.main(["tui", "--config", str(rig.config)]) == 0
+    assert launched == [rig.config]
+
+
+async def until(pilot, condition):
+    async with asyncio.timeout(TIMEOUT):
         while not condition():
             await pilot.pause()
 
 
-async def _click_when_ready(pilot: Pilot[None], app: tui.FpvUploaderApp, selector: str) -> None:
-    # Textual ignores button clicks during its 0.2 s "-active" press effect.
-    await _wait_until(pilot, lambda: not app.screen.query_one(selector, Button).has_class("-active"))
-    await pilot.click(selector)
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_happy_path_and_public_confirmation(rig, monkeypatch, size):
+    from textual.widgets import RichLog
 
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.app import Confirm
 
-def _text(app: tui.FpvUploaderApp, selector: str) -> str:
-    return app.screen.query_one(selector, Static).render().plain
+    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
 
-
-def test_import_erase_requires_confirmation(local_config: Path) -> None:
-    async def drive() -> None:
-        app, commands = _app(local_config)
-        async with app.run_test() as pilot:
-            await pilot.click("#import")
-            assert app.screen.focused.id == "import-keep"
-            await pilot.click("#import-erase")
-            assert app.screen.focused.id == "cancel"
-            assert not commands
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await pilot.press("g")
+            await until(pilot, lambda: app.stage == 3 and app.query_one_optional("#title") is not None)
+            assert app.publish_record.image.size == (16, 9)
+            assert app.query_one("#preview-image").display
+            await pilot.press("g")
+            assert not isinstance(app.screen, Confirm)
+            rig.time += 1
+            await pilot.press("g")
+            assert isinstance(app.screen, Confirm)
+            assert "Test Flights" in app.screen.copy and "Test Pilot" in app.screen.copy
+            assert not rig.uploads
             await pilot.press("enter")
-            assert isinstance(app.screen, tui.MenuScreen)
-            assert not commands
-
-            await _click_when_ready(pilot, app, "#import-erase")
-            await pilot.click("#confirm")
-            await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
-            assert commands == [["import", "--config", str(local_config)]]
-            assert _text(app, "#import-done") == tui.IMPORT_DONE
-            await pilot.click("#publish-now")
-            assert app.screen.focused.id == "render"
-            await pilot.click("#back")
-            assert isinstance(app.screen, tui.HomeScreen)
+            await until(pilot, lambda: app.publish_record.status == "Published")
+            assert rig.uploads[0][0] == "public"
+            assert app.publish_record.link == "https://youtu.be/uploaded"
+            app.action_log()
+            log = app.query_one(RichLog)
+            await pilot.pause()
+            before = len(log.lines)
+            s.add_event("A new job event.")
+            await app.redraw()
+            assert len(log.lines) == before + 1
 
     asyncio.run(drive())
 
 
-def test_public_publish_requires_confirmation(local_config: Path) -> None:
-    async def drive() -> None:
-        app, commands = _app(local_config)
-        async with app.run_test() as pilot:
-            await pilot.click("#publish")
-            assert app.screen.focused.id == "render"
-            await pilot.click("#public")
-            assert _text(app, "#confirmation Static") == "Publish 1 video(s) publicly on YouTube?"
-            assert app.screen.focused.id == "cancel"
-            assert not commands
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size):
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.app import Confirm
+
+    rig.paths += [rig.clip("PICT2.AVI")]
+    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
+        [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
+    applied = []
+    monkeypatch.setattr(link, "apply_links", lambda cfg, folder, mapping: (
+        applied.append(mapping) or link.LinkResult([], cfg.done_dir, [])))
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await pilot.click("#go", offset=(2, 1))
+            await until(pilot, lambda: app.linking and app.query_one_optional("#logs") is not None)
+            await pilot.click("#logs", offset=(3, 1))
+            await pilot.press("x", "u")
+            assert s.links.logs[0].clip == "PICT1.AVI"
+            await pilot.press("2", "1")
+            rig.time += 1
+            await pilot.press("g")
+            assert isinstance(app.screen, Confirm) and "PICT2.AVI" in app.screen.copy
             await pilot.press("escape")
-            assert isinstance(app.screen, tui.MenuScreen)
-            assert not commands
-
-            await _click_when_ready(pilot, app, "#public")
-            await pilot.click("#confirm")
-            await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
-            assert commands == [["run", "--config", str(local_config)]]
+            assert not applied
+            await pilot.press("g")
+            await pilot.press("tab", "enter")
+            await until(pilot, lambda: bool(applied) and not app.linking)
+            assert applied == [[("PICT1.AVI", [1]), ("PICT2.AVI", [])]]
 
     asyncio.run(drive())
 
 
-def test_failed_task_logs_stdout_and_stderr(local_config: Path) -> None:
-    async def drive() -> None:
-        app, commands = _app(
-            local_config,
-            "import sys; print('Rendering — 10%'); "
-            "sys.stderr.buffer.write(b'Bad bytes: \\xff\\n'); sys.exit(7)",
-        )
-        async with app.run_test() as pilot:
-            await pilot.click("#publish")
-            await pilot.press("enter")
-            await _wait_until(pilot, lambda: _text(app, "#task-status") == "Failed (exit code 7)")
-            assert app.screen.query_one(Log).lines == ["Rendering — 10%", "Bad bytes: �", ""]
-            assert commands == [["render", "--config", str(local_config)]]
-            assert not app.screen.query_one("#back", Button).disabled
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.app import Confirm
 
-    asyncio.run(drive())
+    entered, release, finished = Event(), Event(), Event()
 
+    def cancellable(cfg, *, cancelled, **options):
+        entered.set()
+        assert cancelled.wait(TIMEOUT)
+        assert release.wait(TIMEOUT)
+        finished.set()
+        raise FpvError("Import cancelled.")
 
-def test_log_preserves_long_lines_and_unterminated_output(local_config: Path) -> None:
-    async def drive() -> None:
-        long_line = "a" * (tui.OUTPUT_CHUNK_BYTES + 1)
-        app, _ = _app(local_config, f"print('a' * {len(long_line)}); print('end', end='')")
-        async with app.run_test() as pilot:
-            await pilot.click("#publish")
-            await pilot.press("enter")
-            await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
-            assert app.screen.query_one(Log).lines == [long_line, "end"]
+    monkeypatch.setattr(importer, "run_import", cancellable)
 
-    asyncio.run(drive())
-
-
-@pytest.mark.parametrize("key", [None, "R"], ids=["button", "shift-r"])
-def test_home_refresh_updates_drone_status(
-    local_config: Path, monkeypatch: pytest.MonkeyPatch, key: str | None
-) -> None:
-    ports: list[str] = []
-    monkeypatch.setattr(msp, "stm32_ports", lambda: ports)
-
-    async def drive() -> None:
-        app, _ = _app(local_config)
-        async with app.run_test() as pilot:
-            assert "Drone: not detected" in _text(app, "#home-status")
-            ports.append("/dev/ttyACM0")
-            if key is None:
-                await pilot.click("#refresh")
-            else:
-                await pilot.press(key)
-            assert "Drone: detected" in _text(app, "#home-status")
-
-    asyncio.run(drive())
-
-
-def test_home_can_refresh_after_missing_config(local_config: Path) -> None:
-    local_config.unlink()
-
-    async def drive() -> None:
-        app, commands = _app(local_config)
-        async with app.run_test() as pilot:
-            assert "Configuration file missing" in _text(app, "#home-status")
-            for name in ("import", "publish", "tools"):
-                assert app.screen.query_one(f"#{name}", Button).disabled
-            assert not app.screen.query_one("#refresh", Button).disabled
-            assert not app.screen.query_one("#quit", Button).disabled
-            assert not commands
-
-            local_config.write_text("{}", encoding="utf-8")
-            await pilot.press("r")
-            assert "Drone: not detected" in _text(app, "#home-status")
-            assert "Videos to publish: 1" in _text(app, "#home-status")
-            assert "YouTube: not authorized (a browser will open)" in _text(app, "#home-status")
-            assert not app.screen.query_one("#publish", Button).disabled
-
-    asyncio.run(drive())
-
-
-@pytest.mark.parametrize("quit_app", [False, True])
-def test_running_task_can_be_stopped(local_config: Path, quit_app: bool) -> None:
-    async def drive() -> None:
-        app, _ = _app(local_config, "import time; print('Started'); time.sleep(10)")
-        async with app.run_test() as pilot:
-            await pilot.click("#tools")
-            await pilot.click("#sync")
-            task = app.screen
-            log = task.query_one(Log)
-            await _wait_until(pilot, lambda: "Started" in log.lines)
-            assert _text(app, "#task-status") == "Running…"
-            assert task.query_one("#back", Button).disabled
-
-            await pilot.press("ctrl+q" if quit_app else "escape")
-            assert app.screen.focused.id == "cancel"
-            await pilot.press("enter")
-            assert task.running
-            await pilot.press("ctrl+q" if quit_app else "escape")
-            await pilot.click("#confirm")
-            await _wait_until(pilot, lambda: not task.running)
-            assert task.process.returncode not in (0, None)
-            assert log.lines == ["Started", "You can resume the run safely."]
-            if quit_app:
-                assert app.return_code == 0
-            else:
-                await pilot.click("#back")
-                assert isinstance(app.screen, tui.HomeScreen)
-
-    asyncio.run(drive())
-
-
-def test_running_import_refuses_to_stop_or_quit(local_config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    release = local_config.with_name("finish-import")
-    notifications = []
-
-    async def drive() -> None:
-        app, _ = _app(
-            local_config,
-            f"import time; from pathlib import Path\n"
-            f"for _ in range(500):\n"
-            f"    if Path({str(release)!r}).exists(): break\n"
-            f"    time.sleep(0.01)",
-        )
-        monkeypatch.setattr(app, "notify", notifications.append)
-        async with app.run_test() as pilot:
-            await pilot.click("#import")
-            await pilot.press("enter")
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await pilot.press("g")
+            assert await asyncio.to_thread(entered.wait, TIMEOUT)
             try:
-                assert not app.screen.query("#stop")
-                await pilot.press("escape", "ctrl+q")
-                assert notifications == ["Wait for the import to finish"] * 2
-                assert _text(app, "#task-status") == "Running…"
+                await pilot.press("ctrl+q")
+                assert isinstance(app.screen, Confirm) and app.screen.focused.id == "cancel"
+                await pilot.click("#confirm")
+                await until(pilot, lambda: s.import_job.cancelled.is_set())
+                assert not app._exit and not finished.is_set()
             finally:
-                release.touch()
-            await _wait_until(pilot, lambda: _text(app, "#task-status") == "Done")
+                release.set()
+            assert await asyncio.to_thread(finished.wait, TIMEOUT)
+            await until(pilot, lambda: app._exit)
 
     asyncio.run(drive())
-
-
-def test_cli_launches_tui_without_loading_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    config = tmp_path / "missing.yaml"
-    launched = []
-
-    def run(app: tui.FpvUploaderApp) -> None:
-        launched.append(app.config_path)
-
-    monkeypatch.setattr(cli, "load_config", lambda path: pytest.fail("The TUI loads its own config"))
-    monkeypatch.setattr(tui.FpvUploaderApp, "run", run)
-    assert cli.main(["tui", "--config", str(config)]) == 0
-    assert launched == [config]

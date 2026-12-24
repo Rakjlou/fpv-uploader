@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import pipeline
 from .config import Config, load_config
-from .console import ImportConsole, progress
+from .console import ConsoleObserver, ImportConsole
 from .errors import FpvError
 from .media import resolve_ffprobe
 from .tracks import sync_tracks
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
 
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
-    tui = commands.add_parser("tui", help="Open the interactive menu.")
+    tui = commands.add_parser("tui", help="Open the interactive ground station.")
     for command in (run, render, publish, importer, link, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
@@ -134,16 +134,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.no_trim:
                 cfg.trim_idle = False
             if args.command == "render":
-                return pipeline.render(cfg, force=args.force, state_path=args.state, progress=progress)
+                return pipeline.render(cfg, force=args.force, state_path=args.state, observer=ConsoleObserver())
             if args.command == "publish":
-                return pipeline.publish(cfg, unlisted=args.unlisted, state_path=args.state)
-            return pipeline.run(cfg, unlisted=args.unlisted, state_path=args.state, progress=progress)
+                return pipeline.publish(cfg, unlisted=args.unlisted, state_path=args.state, observer=ConsoleObserver())
+            return pipeline.run(cfg, unlisted=args.unlisted, state_path=args.state, observer=ConsoleObserver())
         if args.command == "import":
             from .importer import run_import
 
             console = ImportConsole()
-            result = run_import(cfg, keep=args.keep, no_blackbox=args.no_blackbox, port=args.port, card=args.sd,
-                                out=console.message, progress=console.progress)
+            result = run_import(cfg, keep=args.keep or not cfg.import_erase,
+                                no_blackbox=args.no_blackbox, port=args.port, card=args.sd,
+                                out=console.message, progress=lambda device: console.progress(device.value, "B"))
             if result.needs_link:
                 command = link_command(result.folder.name, args.config)
                 console.message(f"Link the blackbox logs to the videos. Run {command} to list them.")

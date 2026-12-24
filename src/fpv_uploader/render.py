@@ -1,12 +1,15 @@
+"""Render MOV files and verify their video and audio before returning them."""
+
 import math
 import os
 import subprocess
 import threading
-from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from .config import Config
+from .console import JobObserver
 from .errors import FpvError
 from .media import count_video_packets, media_duration, probe
 from .tracks import Track
@@ -196,7 +199,7 @@ def _validate_output(
         )
 
 
-def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable[[int, int], None] | None) -> None:
+def _run_with_frames(command: list[str], frames: FrameSource, observer: JobObserver) -> None:
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     stderr_chunks: list[bytes] = []
     reader = threading.Thread(target=lambda: stderr_chunks.append(proc.stderr.read()), daemon=True)
@@ -207,15 +210,17 @@ def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable
                 proc.stdin.write(frames.render(k))
             except OSError:
                 break  # ffmpeg stopped. Check its exit code and the rendered file to find out why.
-            if progress is not None:
-                progress(k + 1, frames.n_frames)
+            observer.check()
+            observer.progress(k + 1, frames.n_frames)
+    except BaseException:
+        proc.kill()
+        raise
     finally:
-        try:
+        with suppress(OSError):
             proc.stdin.close()
-        except OSError:
-            pass
         code = proc.wait()
         reader.join()
+        proc.stderr.close()
     stderr = b"".join(stderr_chunks).decode("utf-8", "replace")
     if code != 0:
         raise subprocess.CalledProcessError(code, command, stderr=stderr)
@@ -223,6 +228,23 @@ def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable
 
 def render_path(cfg: Config, name: str) -> Path:
     return cfg.output_dir / f"{name}.mov"
+
+
+def _run_copy(command: list[str], observer: JobObserver) -> None:
+    # A stream copy has no frame callback. Check for Stop while draining ffmpeg's pipes.
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace") as proc:
+        try:
+            while True:
+                observer.check()
+                with suppress(subprocess.TimeoutExpired):
+                    _, stderr = proc.communicate(timeout=0.1)
+                    break
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, command, stderr=stderr)
 
 
 def render_video(
@@ -234,10 +256,11 @@ def render_video(
     *,
     overlay: FrameSource | None = None,
     name: str | None = None,
-    progress: Callable[[int, int], None] | None = None,
+    observer: JobObserver = JobObserver(),
 ) -> Path:
     """Render the video with its soundtrack. Copy the video stream as is when there is no overlay.
     With an overlay, re-encode it as 1920x1080 H.264 with the telemetry panels."""
+    observer.check()
     try:
         source_info = probe(ffprobe, source)
         source_packets = count_video_packets(ffprobe, source) if overlay is None else 0
@@ -268,25 +291,28 @@ def render_video(
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         if overlay is None:
             command = build_command(ffmpeg, source, track_paths, duration, cfg, output_part)
-            subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
+            _run_copy(command, observer)
         else:
             command = build_overlay_command(ffmpeg, source, track_paths, duration, cfg, output_part, overlay)
-            _run_with_frames(command, overlay, progress)
+            _run_with_frames(command, overlay, observer)
+        observer.check()
+        observer.stage("VERIFY")
+        # Verify the staged file so cancellation does not leave an incomplete final MOV.
+        try:
+            if overlay is None:
+                _validate_output(ffprobe, output_part, source_codec, duration, source_packets)
+            else:
+                _validate_overlay_output(ffprobe, output_part, duration, overlay)
+        except FpvError as exc:
+            raise RenderError(f"Verification failed for rendered video {output}: {exc}") from exc
+        observer.check()
         os.replace(output_part, output)
     except subprocess.CalledProcessError as exc:
-        output_part.unlink(missing_ok=True)
         stderr = "\n".join((exc.stderr or "").splitlines()[-20:])
         raise RenderError(f"ffmpeg failed for {source} (exit code {exc.returncode}).\n{stderr}") from exc
     except OSError as exc:
-        output_part.unlink(missing_ok=True)
         raise RenderError(f"Cannot render {source} to {output}: {exc}") from exc
+    finally:
+        output_part.unlink(missing_ok=True)
 
-    try:
-        if overlay is None:
-            _validate_output(ffprobe, output, source_codec, duration, source_packets)
-        else:
-            _validate_overlay_output(ffprobe, output, duration, overlay)
-    except FpvError as exc:
-        output.unlink(missing_ok=True)
-        raise RenderError(f"Verification failed for rendered video {output}: {exc}") from exc
     return output

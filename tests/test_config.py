@@ -1,10 +1,11 @@
 from pathlib import Path
+from stat import S_IMODE
 from types import SimpleNamespace
 
 import pytest
 
 from fpv_uploader.config import (
-    Config, ConfigError, load_config, parse_title_number, render_description, render_title, title_lines,
+    Config, ConfigError, load_config, parse_title_number, render_description, render_title, title_lines, update_config,
 )
 
 
@@ -29,6 +30,77 @@ def test_load_example(tmp_path: Path) -> None:
         SimpleNamespace(title="Second", artist="Artist B"),
     ]
     assert render_description(cfg, 25, tracks) == "Music:\n- First — Artist A\n- Second — Artist B\n"
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_update_example_preserves_other_bytes_and_mode(tmp_path: Path, ending: bytes) -> None:
+    example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    original = example.read_bytes().replace(b"\n", ending)
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(original)
+    path.chmod(0o640)
+    mode = S_IMODE(path.stat().st_mode)
+
+    update_config(path, {"start_index": 40, "title_template": "Flight {n}", "description_template": "{tracklist}\n"})
+
+    assert path.read_bytes() == (
+        original.replace(b"start_index: 25", b"start_index: 40")
+        .replace(b'"Air75II - Flight #{n}"', b'"Flight {n}"')
+        .replace(ending.join((b"|", b"  Music:", b"  {tracklist}")), b'"{tracklist}\\n"')
+    )
+    assert S_IMODE(path.stat().st_mode) == mode
+    cfg = load_config(path)
+    assert (cfg.start_index, cfg.title_template, cfg.description_template) == (40, "Flight {n}", "{tracklist}\n")
+
+
+@pytest.mark.parametrize(("original", "expected"), [
+    (b"", b"trim_idle: false\n"),
+    (b"# initial comment", b"# initial comment\ntrim_idle: false\n"),
+    (b"# first\r\nstart_index: 42 # last", b"# first\r\nstart_index: 42 # last\r\ntrim_idle: false\r\n"),
+    (b"---\n# empty document\n...\n", b"---\n# empty document\ntrim_idle: false\n...\n"),
+    (b"{} # last\n", b"{trim_idle: false} # last\n"),
+])
+def test_update_appends_a_missing_key(tmp_path: Path, original: bytes, expected: bytes) -> None:
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(original)
+    update_config(path, {"trim_idle": False})
+    assert path.read_bytes() == expected
+    assert load_config(path).trim_idle is False
+
+
+def test_update_keeps_comments_when_editing_scalars(tmp_path: Path) -> None:
+    path = tmp_path / "settings.yaml"
+    path.write_bytes(
+        b"description_template: >-  # keep header\r\n"
+        b"  Music {n}\r\n\r\n"
+        b"video_extensions:\r\n# keep before\r\n- .avi  # keep within\r\n- .mov\r\n"
+        b"playlist_id: # keep empty\r\n"
+    )
+    update_config(path, {"description_template": "New {n}", "playlist_id": "42"})
+    assert path.read_bytes() == (
+        b'description_template: "New {n}"  # keep header\r\n\r\n'
+        b"video_extensions:\r\n# keep before\r\n- .avi  # keep within\r\n- .mov\r\n"
+        b'playlist_id: "42" # keep empty\r\n'
+    )
+    assert load_config(path).video_extensions == [".avi", ".mov"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"start_index": 42, "trim_idle": "false"},
+    {"start_index": 42, "title_template": "Flight {unknown}"},
+    {"start_index": 42, "unknown": True},
+    {"start_index": 42, "video_extensions": [".mp4"]},
+])
+def test_update_invalid_config_leaves_original_in_place(tmp_path: Path, changes: dict) -> None:
+    path = tmp_path / "settings.yaml"
+    original = b"# keep me\r\nstart_index: 25\r\n"
+    path.write_bytes(original)
+    inode = path.stat().st_ino
+    with pytest.raises(ConfigError):
+        update_config(path, changes)
+    assert path.read_bytes() == original
+    assert path.stat().st_ino == inode
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_current_overlay_style(tmp_path: Path) -> None:

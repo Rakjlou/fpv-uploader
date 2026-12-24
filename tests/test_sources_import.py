@@ -1,5 +1,6 @@
 import signal
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -13,13 +14,13 @@ from fpv_uploader.config import Config, render_description
 from fpv_uploader.errors import FpvError
 from fpv_uploader.media import natural_key
 from fpv_uploader.msp import _crc8_dvb_s2, Msp, MspDisconnected, MspError
-from fpv_uploader.sources import discover, output_name
+from fpv_uploader.sources import discover, output_name, scan
 
 from test_blackbox import build_log
 
 
 def make_cfg(tmp_path: Path) -> Config:
-    cfg = Config(videos_dir=tmp_path / "videos")
+    cfg = Config(videos_dir=tmp_path / "videos", done_dir=tmp_path / "done")
     cfg.videos_dir.mkdir()
     return cfg
 
@@ -79,6 +80,46 @@ def test_discover_rejects_inconsistent_flight_folder(tmp_path: Path, videos: int
         discover(cfg)
     if videos:
         assert "fpv-uploader link flight" in str(exc.value)
+
+
+def test_scan_returns_usable_sources_alongside_link_folders_and_errors(tmp_path, monkeypatch) -> None:
+    cfg = make_cfg(tmp_path)
+    ready = touch(cfg.videos_dir / "PICT1.AVI")
+    linkable = cfg.videos_dir / "linkable"
+    touch(linkable / "PICT1.AVI")
+    touch(linkable / "PICT2.AVI")
+    touch(linkable / "blackbox.bbl")
+    invalid = cfg.videos_dir / "no-video"
+    touch(invalid / "blackbox.bbl")
+    blocked = cfg.videos_dir / "blocked"
+    blocked.mkdir()
+    (cfg.videos_dir / "empty").mkdir()
+    iterdir = Path.iterdir
+
+    def read(path):
+        if path == blocked:
+            raise PermissionError("test folder is unreadable")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", read)
+    result = scan(cfg)
+    assert [item.video for item in result.sources] == [ready]
+    assert result.needs_link == [linkable]
+    assert result.notes == ["empty: skipped folder with no video files"]
+    assert list(result.errors) == [blocked, invalid]
+    assert "unreadable" in str(result.errors[blocked])
+    assert "no video" in str(result.errors[invalid])
+    with pytest.raises(FpvError, match="unreadable"):
+        discover(cfg)
+
+
+def test_scan_reports_an_unavailable_videos_directory(tmp_path: Path) -> None:
+    cfg = Config(videos_dir=tmp_path / "missing")
+    result = scan(cfg)
+    assert not result.sources and not result.notes and not result.needs_link
+    assert "Cannot read videos folder" in str(result.errors[cfg.videos_dir])
+    with pytest.raises(FpvError, match="Cannot read videos folder"):
+        discover(cfg)
 
 
 def test_description_places_chapters() -> None:
@@ -224,6 +265,17 @@ def import_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return cfg, card, video, msp, log
 
 
+def test_opening_a_busy_port_raises_port_busy(monkeypatch) -> None:
+    from errno import EBUSY
+
+    def busy(*args, **kwargs):
+        raise serial.SerialException(EBUSY, "Cannot open the fixture port")
+
+    monkeypatch.setattr(serial, "Serial", busy)
+    with pytest.raises(msp_module.PortBusy):
+        Msp("fixture-port")
+
+
 def test_import_copies_verifies_then_wipes(import_setup) -> None:
     cfg, card, video, msp, log = import_setup
     messages: list[str] = []
@@ -237,6 +289,118 @@ def test_import_copies_verifies_then_wipes(import_setup) -> None:
     assert msp.serial.erased and msp.serial.closed
     assert "Drone: safe to unplug" in messages
     assert messages[-1] == f"Import complete: {folder}"
+
+
+@pytest.mark.parametrize(("saved", "keep_flash"), [(False, False), (True, False), (True, True)])
+def test_selected_import_deletes_only_selected_and_guards_flash(import_setup, saved, keep_flash) -> None:
+    cfg, card, video, msp, log = import_setup
+    skipped = touch(video.with_name("PICT0002.AVI"), b"new clip")
+    if saved:
+        touch(cfg.done_dir / "previous" / "2_101DSCIM_pict0002.avi", b"new clip")
+    messages, events = [], []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(importer.run_import, cfg, card=card, videos=[video],
+                               out=messages.append, event=events.append, keep_flash=keep_flash).result()
+    assert sorted(path.name for path in result.folder.iterdir()) == [video.name, "blackbox.bbl"]
+    assert (result.folder / "blackbox.bbl").read_bytes() == log
+    assert not result.needs_link
+    assert not video.exists() and skipped.exists()
+    erased_flash = saved and not keep_flash
+    assert msp.serial.erased is erased_flash
+    assert events == [importer.ClipDeleted(video)] + ([importer.FlashEmpty()] if erased_flash else [])
+    assert any("unimported videos" in message for message in messages) is not saved
+
+
+@pytest.mark.parametrize("selection", [[], [Path("outside.AVI")]])
+def test_import_rejects_empty_or_off_card_selection(import_setup, selection) -> None:
+    cfg, card, video, msp, _ = import_setup
+    with pytest.raises(FpvError, match="Nothing was erased"):
+        importer.run_import(cfg, card=card, videos=selection)
+    assert video.exists() and not msp.serial.erased and not msp.serial.closed
+    assert list(cfg.videos_dir.iterdir()) == []
+
+
+def test_already_imported_matches_visible_files_by_name_and_size_at_one_level(import_setup, monkeypatch) -> None:
+    cfg, _, video, _, _ = import_setup
+    other = touch(video.with_name("PICT0002.AVI"), b"b")
+    touch(cfg.videos_dir / video.name, b"wrong size")
+    touch(cfg.videos_dir / ".staging.part" / video.name, video.read_bytes())
+    touch(cfg.done_dir / "outer" / "inner" / video.name, video.read_bytes())
+    touch(cfg.done_dir / f"no-underscore{video.name}", video.read_bytes())
+    touch(cfg.videos_dir / other.name, b"b")
+    assert not importer.already_imported(cfg, video)
+    assert importer.already_imported(cfg, other)
+    folder = cfg.done_dir / "archive"
+    touch(folder / f"100DSCIM_{video.name.lower()}", video.read_bytes())
+    index = importer.imported_video_index(cfg)
+
+    def unexpected_scan(_):
+        pytest.fail("Re-read a directory for the same batch")
+
+    monkeypatch.setattr(Path, "iterdir", unexpected_scan)
+    assert importer.already_imported(cfg, video, index=index)
+    assert importer.already_imported(cfg, other, index=index)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_reports_device_phases_at_safe_boundaries(import_setup, monkeypatch, fail) -> None:
+    cfg, card, video, msp, _ = import_setup
+    monkeypatch.setattr(importer.sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == card)
+    ejected = Event()
+    phases = {device: [] for device in importer.Device}
+    phase = importer.Phase
+
+    def eject(args, **kwargs):
+        ejected.set()
+        return CompletedProcess(args, 0)
+
+    def status(device, current):
+        phases[device].append(current)
+        if current == phase.SAFE:
+            if device == importer.Device.CARD:
+                assert ejected.is_set()
+            else:
+                assert msp.serial.closed and msp.serial.erased
+        if current == phase.ERASING:
+            assert all(phase.VERIFIED in seen for seen in phases.values())
+
+    def fail_erase(**kwargs):
+        raise MspError("Flash erase timed out")
+
+    monkeypatch.setattr(importer.subprocess, "run", eject)
+    if fail:
+        monkeypatch.setattr(msp, "erase_flash", fail_erase)
+        with pytest.raises(FpvError, match="Flash erase timed out"):
+            importer.run_import(cfg, card=card, status=status)
+    else:
+        importer.run_import(cfg, card=card, status=status)
+    assert not video.exists() and msp.serial.closed
+    busy = [phase.COPYING, phase.VERIFYING, phase.VERIFIED, phase.ERASING]
+    assert phases[importer.Device.CARD] == [*busy, phase.SAFE]
+    assert phases[importer.Device.DRONE] == (busy if fail else [*busy, phase.SAFE])
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_probe_drone_reads_summary_and_always_closes(import_setup, monkeypatch, fail) -> None:
+    _, _, _, msp, log = import_setup
+
+    def find(port):
+        assert port == msp.port
+        return msp, "BTFL 26.6.0"
+
+    def fail_summary():
+        raise MspError("Cannot read flash")
+
+    monkeypatch.setattr(importer, "find_flight_controller", find)
+    if fail:
+        monkeypatch.setattr(msp, "flash_summary", fail_summary)
+        with pytest.raises(MspError, match="Cannot read flash"):
+            importer.probe_drone(msp.port)
+    else:
+        identity, summary = importer.probe_drone(msp.port)
+        assert identity == "BTFL 26.6.0" and summary.used == len(log)
+    assert msp.serial.closed and not msp.serial.erased
 
 
 def test_import_keep_leaves_sources(import_setup) -> None:
@@ -309,7 +473,7 @@ def test_import_workers_overlap_and_verify_before_erasing(import_setup, monkeypa
     erase_flash = msp.erase_flash
     unlink = Path.unlink
 
-    def progress(label, unit):
+    def progress(device):
         def update(done, total):
             worker_ids.add(get_ident())
             synchronize.wait(timeout=5)
@@ -356,11 +520,11 @@ def test_interrupt_cancels_active_workers_and_joins_before_cleanup(
     stopped = set()
     error = KeyboardInterrupt() if failure == "Ctrl+C" else FpvError(f"{failure} failed")
 
-    def progress(label, unit):
+    def progress(device):
         def update(done, total):
             assert done < total  # Cancellation must stop the worker before its next chunk.
             synchronize.wait(timeout=5)
-            if label == failure:
+            if device.value == failure:
                 raise error
             assert cancelled.wait(5)
             assert not msp.serial.closed
@@ -393,12 +557,15 @@ def test_interrupt_cancels_active_workers_and_joins_before_cleanup(
     monkeypatch.setattr(importer, "_copy_verified", watch(importer._copy_verified, "Video"))
     monkeypatch.setattr(importer, "_download_logs", watch(importer._download_logs, "Blackbox"))
 
-    with pytest.raises(type(error)) as exc:
+    expected = KeyboardInterrupt if failure == "Ctrl+C" else importer.ImportFailure
+    with pytest.raises(expected) as exc:
         importer.run_import(cfg, card=card, out=lambda _: None, progress=progress, cancelled=cancelled)
     if failure == "caller":
-        assert str(exc.value) == "Import cancelled. Nothing was erased."
-    else:
+        assert str(exc.value) == "Import cancelled. Nothing was erased." and not exc.value.erased
+    elif failure == "Ctrl+C":
         assert exc.value is error
+    else:
+        assert exc.value.__cause__ is error and not exc.value.erased
     assert stopped == {"Video", "Blackbox"} - {failure}
     assert list(cfg.videos_dir.iterdir()) == []
     assert video.exists() and msp.serial.flash.startswith(log) and not msp.serial.erased and msp.serial.closed
@@ -455,10 +622,10 @@ def test_failed_card_deletion_keeps_verified_copies_and_flash(import_setup, monk
         return unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", fail_one)
-    with pytest.raises(FpvError, match="Cannot delete .*PICT0002.AVI") as exc:
+    with pytest.raises(importer.ImportFailure, match="Cannot delete .*PICT0002.AVI") as exc:
         importer.run_import(cfg, card=card, out=lambda _: None)
     folder, = cfg.videos_dir.iterdir()
-    assert f"Verified copies are in {folder}" in str(exc.value)
+    assert exc.value.erased and f"Verified copies are in {folder}" in str(exc.value)
     assert not video.exists() and second.exists() and not msp.serial.erased
     assert (folder / video.name).read_bytes() == b"video" * 1000
     assert (folder / second.name).read_bytes() == b"second"
@@ -538,9 +705,12 @@ def test_import_card_eject_messages(import_setup, monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(importer.subprocess, "run", eject)
     messages = []
-    importer.run_import(cfg, card=card, out=messages.append)
+    phases = []
+    importer.run_import(cfg, card=card, out=messages.append, status=lambda device, phase: phases.append((device, phase)))
     assert bool(calls) == (outcome not in {"not a mount", "Windows"})
     assert ("SD card: safe to remove" in messages) == (outcome == "success")
+    assert ((importer.Device.CARD, importer.Phase.SAFE) in phases) == (outcome == "success")
+    assert ((importer.Device.CARD, importer.Phase.EJECT_REQUIRED) in phases) == (outcome != "success")
     assert ("SD card: eject it before removing it" in messages) == (outcome != "success")
     assert any("Warning: cannot eject" in message for message in messages) == (outcome in {"failure", "unavailable"})
     assert msp.serial.erased

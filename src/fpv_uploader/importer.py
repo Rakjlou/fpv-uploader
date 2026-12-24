@@ -10,10 +10,11 @@ import signal
 import string
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum, auto
 from pathlib import Path
 from threading import Event, current_thread, main_thread
 
@@ -22,7 +23,7 @@ from .config import Config
 from .console import ProgressFn
 from .errors import FpvError
 from .media import is_hidden, natural_key
-from .msp import CHUNK, Msp, MspError, find_flight_controller
+from .msp import CHUNK, FlashSummary, Msp, MspError, find_flight_controller
 from .sources import BLACKBOX_NAME, require_new, video_extensions
 from .state import file_sha256
 
@@ -37,6 +38,63 @@ EJECT_TIMEOUT = 10  # Seconds to wait for macOS to unmount the card.
 class ImportResult:
     folder: Path
     needs_link: bool
+
+
+class NoCardError(FpvError):
+    """No DVR card is mounted."""
+
+
+class ImportFailure(FpvError):
+    """Report an import failure with the known result of deletion."""
+
+    def __init__(self, message: str, *, erased: bool = False):
+        self.erased = erased
+        super().__init__(message if erased else f"{message} Nothing was erased.")
+
+
+@dataclass(frozen=True)
+class ClipDeleted:
+    path: Path
+
+
+@dataclass(frozen=True)
+class FlashEmpty:
+    pass
+
+
+def import_event_message(event: ClipDeleted | FlashEmpty) -> str:
+    if isinstance(event, ClipDeleted):
+        return f"    Deleted {event.path.name} from the SD card"
+    return "    Blackbox flash is empty"
+
+
+def may_erase_flash(
+    selected: Collection[Path], skipped: Iterable[Path], imported: Callable[[Path], bool],
+) -> bool:
+    """Every clip left on the card must already have a copy."""
+    return bool(selected) and all(map(imported, skipped))
+
+
+class Device(Enum):
+    CARD = "Video"
+    DRONE = "Blackbox"
+
+
+class Phase(Enum):
+    WAITING = auto()
+    COPYING = auto()
+    VERIFYING = auto()
+    VERIFIED = auto()
+    ERASING = auto()
+    SAFE = auto()
+    EJECT_REQUIRED = auto()
+
+
+def probe_drone(port: str | None = None) -> tuple[str, FlashSummary]:
+    """Read the identity and flash summary, then release the serial port."""
+    msp, identity = find_flight_controller(port)
+    with msp:
+        return identity, msp.flash_summary()
 
 
 def _removable_roots() -> list[Path]:
@@ -81,10 +139,43 @@ def find_dvr_videos(cfg: Config, card: Path | None = None) -> tuple[Path, list[P
     if card is not None and not found:
         raise FpvError(f"No DCIM folder on {card}.")
     if not found:
-        raise FpvError("No DVR SD card detected (a removable volume with a DCIM folder).")
+        raise NoCardError("No DVR SD card detected (a removable volume with a DCIM folder).")
     if len(found) > 1:
         raise FpvError("Multiple SD cards detected: " + ", ".join(str(r) for r, _ in found) + ". Specify --sd.")
     return found[0]
+
+
+def imported_video_index(cfg: Config) -> dict[int, set[str]]:
+    """Index visible files by size so a batch of card videos needs only one directory scan."""
+    by_size: dict[int, set[str]] = {}
+    extensions = video_extensions(cfg)
+    for root in dict.fromkeys((cfg.videos_dir, cfg.done_dir)):
+        try:
+            folders = [root]
+            for folder in folders:
+                try:
+                    entries = list(folder.iterdir())
+                except FileNotFoundError:
+                    continue
+                for entry in entries:
+                    # A staged import or a symlink to the card is not a verified local copy.
+                    if is_hidden(entry) or entry.is_symlink():
+                        continue
+                    if folder == root and entry.is_dir():
+                        folders.append(entry)
+                    elif entry.suffix.casefold() in extensions and entry.is_file():
+                        by_size.setdefault(entry.stat().st_size, set()).add(entry.name.casefold())
+        except OSError as exc:
+            raise FpvError(f"Cannot check imported videos in {root}: {exc}") from exc
+    return by_size
+
+
+def already_imported(cfg: Config, video: Path, *, index: dict[int, set[str]] | None = None) -> bool:
+    """Match a card video by size and name, allowing the importer's collision prefixes."""
+    if index is None:
+        index = imported_video_index(cfg)
+    name = video.name.casefold()
+    return any(saved == name or saved.endswith(f"_{name}") for saved in index.get(video.stat().st_size, ()))
 
 
 def _destination_names(videos: list[Path]) -> list[str]:
@@ -94,11 +185,11 @@ def _destination_names(videos: list[Path]) -> list[str]:
         return original
     names = []
     for video in videos:
-        prefix = f"{video.parent.name}_{video.stem}"
-        name = prefix + video.suffix
+        prefix = f"{video.parent.name}_{video.name}"
+        name = prefix
         index = 2
         while name.casefold() in reserved:
-            name = f"{prefix}_{index}{video.suffix}"
+            name = f"{index}_{prefix}"
             index += 1
         reserved.add(name.casefold())
         names.append(name)
@@ -111,7 +202,7 @@ def _destination_names(videos: list[Path]) -> list[str]:
 
 def _copy_verified(
     source: Path, destination: Path, total: int, progress: ProgressFn,
-    check_cancelled: Callable[[], None],
+    check_cancelled: Callable[[], None], verifying: Callable[[], None],
 ) -> None:
     """Compute the SHA-256 digest while copying, then read the copy back to compare digests."""
     digest = hashlib.sha256()
@@ -127,25 +218,27 @@ def _copy_verified(
                 check_cancelled()
             dst.flush()
             os.fsync(dst.fileno())
+        verifying()
         if done != total or file_sha256(destination, check_cancelled=check_cancelled) != digest.hexdigest():
-            raise FpvError(f"The copy of {source} does not match the original. Nothing was erased.")
+            raise FpvError(f"The copy of {source} does not match the original.")
     except OSError as exc:
         raise FpvError(f"Cannot copy {source}: {exc}") from exc
 
 
 def _download_logs(
-    msp: Msp, used: int, destination: Path, out: Callable[[str], None], progress: ProgressFn | None,
-    check_cancelled: Callable[[], None],
+    msp: Msp, used: int, destination: Path, out: Callable[[str], None], progress: ProgressFn,
+    check_cancelled: Callable[[], None], report: Callable[[Device, Phase], None],
 ) -> None:
     def update(done: int, total: int) -> None:
-        if progress:
-            progress(done, total)
+        progress(done, total)
         check_cancelled()
 
+    report(Device.DRONE, Phase.COPYING)
     out("Downloading blackbox logs over USB (about 90 KB/s)")
     check_cancelled()
     data = msp.download_flash(used, update)
     check_cancelled()
+    report(Device.DRONE, Phase.VERIFYING)
     if len(data) != used or msp.flash_summary().used != used:
         raise FpvError("The blackbox flash changed during the download.")
     for offset in (0, max(0, used - CHUNK)):
@@ -169,18 +262,20 @@ def _download_logs(
         raise FpvError(f"Cannot read the downloaded blackbox logs: {exc}") from exc
     corrupt = sum(log.corrupt_frames for log in logs)
     if corrupt:
-        raise FpvError(f"{corrupt} corrupt blackbox frame(s). Nothing was erased.")
+        raise FpvError(f"{corrupt} corrupt blackbox frame(s).")
     logs = [log for log in logs if len(log.main)]
     if not logs:
-        raise FpvError("The blackbox flash contains no usable logs. Nothing was erased. Use --no-blackbox to import only the videos.")
+        raise FpvError("The blackbox flash contains no usable logs. Use --no-blackbox to import only the videos.")
     duration = sum((log.main[-1, 1] - log.main[0, 1]) / 1e6 for log in logs)
     cut_tails = sum(log.cut_tail for log in logs)
     if cut_tails:
         out(f"    {cut_tails} log(s) cut by a power loss: last frame dropped")
     out(f"    {len(logs)} log(s), {duration:.0f} s of flight, decoding verified")
+    check_cancelled()
+    report(Device.DRONE, Phase.VERIFIED)
 
 
-def _release_card(root: Path, out: Callable[[str], None]) -> None:
+def _release_card(root: Path, out: Callable[[str], None]) -> bool:
     try:
         if sys.platform == "darwin" and root.is_mount():
             result = subprocess.run(
@@ -188,34 +283,38 @@ def _release_card(root: Path, out: Callable[[str], None]) -> None:
             )
             if result.returncode == 0:
                 out("SD card: safe to remove")
-                return
+                return True
             detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
             out(f"Warning: cannot eject the SD card: {detail}")
     except (OSError, subprocess.SubprocessError) as exc:
         out(f"Warning: cannot eject the SD card: {exc}")
     out("SD card: eject it before removing it")
+    return False
 
 
 def _fill_flight_folder(
     msp: Msp | None, used: int, copies: list[tuple[Path, Path, int]], folder: Path,
-    out: Callable[[str], None], progress: Callable[[str, str], ProgressFn] | None,
+    out: Callable[[str], None], progress: Callable[[Device], ProgressFn], report: Callable[[Device, Phase], None],
     videos_verified: Callable[[], None], cancelled: Event, check_cancelled: Callable[[], None],
 ) -> None:
     def copy_videos() -> None:
-        update = progress("Video", "B") if progress else None
+        update = progress(Device.CARD)
         total = sum(size for _, _, size in copies)
         copied = 0
 
         def update_total(done: int, _: int) -> None:
-            if update is not None:
-                update(copied + done, total)
+            update(copied + done, total)
 
         for source, destination, size in copies:
             check_cancelled()
+            report(Device.CARD, Phase.COPYING)
             out(f"Copying video {source.name} ({size / 1e6:.0f} MB)")
-            _copy_verified(source, destination, size, update_total, check_cancelled)
+            _copy_verified(source, destination, size, update_total, check_cancelled,
+                           lambda: report(Device.CARD, Phase.VERIFYING))
             copied += size
             out("    Copy verified (SHA-256)")
+        check_cancelled()
+        report(Device.CARD, Phase.VERIFIED)
         check_cancelled()
         videos_verified()
 
@@ -223,9 +322,8 @@ def _fill_flight_folder(
         try:
             pending = {workers.submit(copy_videos)}
             if used and msp is not None:
-                update_flash = progress("Blackbox", "B") if progress else None
                 pending.add(workers.submit(
-                    _download_logs, msp, used, folder / BLACKBOX_NAME, out, update_flash, check_cancelled,
+                    _download_logs, msp, used, folder / BLACKBOX_NAME, out, progress(Device.DRONE), check_cancelled, report,
                 ))
             while pending:
                 done, pending = wait(pending, timeout=POLL_SECONDS, return_when=FIRST_EXCEPTION)
@@ -244,11 +342,16 @@ def run_import(
     no_blackbox: bool = False,
     port: str | None = None,
     card: Path | None = None,
+    videos: list[Path] | None = None,
+    keep_flash: bool = False,
     out: Callable[[str], None] = print,
-    progress: Callable[[str, str], ProgressFn] | None = None,
+    progress: Callable[[Device], ProgressFn] = lambda _: lambda *_: None,
+    status: Callable[[Device, Phase], None] = lambda *_: None,
     cancelled: Event | None = None,
+    event: Callable[[ClipDeleted | FlashEmpty], None] | None = None,
 ) -> ImportResult:
     """Verify all copies before erasing. Honor the event and Ctrl+C until the first deletion starts."""
+    report_event = event or (lambda notice: out(import_event_message(notice)))
     cancelled = cancelled if cancelled is not None else Event()
     interrupted = False
 
@@ -260,19 +363,29 @@ def run_import(
     def check_cancelled() -> None:
         if interrupted or cancelled.is_set():
             cancelled.set()
-            raise FpvError("Import cancelled. Nothing was erased.")
+            raise ImportFailure("Import cancelled.")
+
+    def release_card() -> None:
+        status(Device.CARD, Phase.SAFE if _release_card(root, out) else Phase.EJECT_REQUIRED)
 
     handle_sigint = current_thread() is main_thread() and signal.getsignal(signal.SIGINT) is signal.default_int_handler
     msp = None
-    erase_pending = False
+    erase_pending = erased = False
     try:
         check_cancelled()
         out("Looking for the SD card" if no_blackbox else "Looking for the drone and SD card")
-        root, videos = find_dvr_videos(cfg, card)
-        out(f"    SD card: {root} ({len(videos)} video(s))")
+        root, card_videos = find_dvr_videos(cfg, card)
+        out(f"    SD card: {root} ({len(card_videos)} video(s))")
         check_cancelled()
-        if not videos:
-            raise FpvError("No video on the SD card. Nothing was imported or erased.")
+        if not card_videos:
+            raise FpvError("No video on the SD card.")
+        wanted = {video.absolute() for video in (card_videos if videos is None else videos)}
+        selected = [video for video in card_videos if video.absolute() in wanted]
+        skipped = set(card_videos).difference(selected)
+        if len(wanted) != len(selected):
+            raise FpvError("A selected video is not on the SD card.")
+        if not selected:
+            raise FpvError("No videos selected.")
 
         used = 0
         if not no_blackbox:
@@ -286,6 +399,7 @@ def run_import(
             if not summary.supported:
                 raise FpvError("This drone has no blackbox flash.")
             if not summary.ready:
+                erase_pending = True
                 raise FpvError("The blackbox flash is not ready. An erase may be in progress.")
             used = summary.used
             out(f"    Blackbox flash used: {used / 1e6:.2f} MB of {summary.total / 1e6:.0f} MB")
@@ -295,7 +409,7 @@ def run_import(
         staging = folder.with_name(f".{folder.name}.part")
         cfg.videos_dir.mkdir(parents=True, exist_ok=True)
         copies = [(video, staging / name, video.stat().st_size)
-                  for video, name in zip(videos, _destination_names(videos), strict=True)]
+                  for video, name in zip(selected, _destination_names(selected), strict=True)]
         needed = sum(size for _, _, size in copies) + used
         free = shutil.disk_usage(cfg.videos_dir).free
         if needed > free:
@@ -308,8 +422,15 @@ def run_import(
 
         try:
             out(f"Flight folder: {folder}")
-            _fill_flight_folder(msp, used, copies, staging, out, progress,
-                                lambda: _release_card(root, out) if keep else None, cancelled, check_cancelled)
+            _fill_flight_folder(msp, used, copies, staging, out, progress, status,
+                                lambda: release_card() if keep else None, cancelled, check_cancelled)
+            erase_flash = False
+            # The caller can only limit erasure to what its button showed.
+            if used and not keep and not keep_flash:
+                index = imported_video_index(cfg) if skipped else {}
+                erase_flash = may_erase_flash(selected, skipped, lambda video: already_imported(cfg, video, index=index))
+                if not erase_flash:
+                    out("Keeping blackbox flash: unimported videos on the SD card may need its logs.")
             out("Kept the originals (--keep)." if keep else "Preparing for the next flight")
             check_cancelled()
             require_new(folder)
@@ -324,14 +445,18 @@ def run_import(
 
         check_cancelled()
         if not keep:
-            for video in videos:
+            status(Device.CARD, Phase.ERASING)
+            check_cancelled()
+            for video in selected:
                 try:
                     video.unlink()
                 except OSError as exc:
                     raise FpvError(f"Cannot delete {video} from the SD card: {exc}. Verified copies are in {folder}.") from exc
-                out(f"    Deleted {video.name} from the SD card")
-            _release_card(root, out)
-            if used and msp is not None:
+                erased = True
+                report_event(ClipDeleted(video))
+            release_card()
+            if erase_flash and msp is not None:
+                status(Device.DRONE, Phase.ERASING)
                 out("    Erasing blackbox flash (the drone stops responding for a few seconds)")
                 erase_pending = True
                 try:
@@ -339,20 +464,27 @@ def run_import(
                 except MspError as exc:
                     raise FpvError(f"{exc} Verified copies are in {folder}.") from exc
                 erase_pending = False
-                out("    Blackbox flash is empty")
+                report_event(FlashEmpty())
     except KeyboardInterrupt:
         cancelled.set()
         raise
-    except OSError as exc:
-        raise FpvError(f"Cannot import into {cfg.videos_dir}: {exc}") from exc
+    except ImportFailure:
+        raise
+    except Exception as exc:
+        detail = f"Cannot import into {cfg.videos_dir}: {exc}" if isinstance(exc, OSError) else str(exc)
+        raise ImportFailure(detail or type(exc).__name__, erased=erased) from exc
     finally:
         try:
             if msp is not None:
-                msp.close()
+                try:
+                    msp.close()
+                except OSError as exc:
+                    raise ImportFailure(f"Cannot close the drone port: {exc}", erased=erased) from exc
                 if not erase_pending:
                     out("Drone: safe to unplug")
+                    status(Device.DRONE, Phase.SAFE)
         finally:
             if handle_sigint:
                 signal.signal(signal.SIGINT, signal.default_int_handler)
     out(f"Import complete: {folder}")
-    return ImportResult(folder, needs_link=bool(used and len(videos) > 1))
+    return ImportResult(folder, needs_link=bool(used and len(selected) > 1))

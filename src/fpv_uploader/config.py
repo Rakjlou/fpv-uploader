@@ -1,4 +1,4 @@
-"""Load settings and validate the metadata templates used for each flight."""
+"""Load and update settings, and validate the metadata used for each flight."""
 
 import re
 import textwrap
@@ -10,11 +10,14 @@ from string import Formatter
 from typing import Protocol, get_type_hints
 
 import yaml
+from yaml import tokens
 
 from .errors import FpvError
 from .osd_font import FONT
+from .state import write_text_atomic
 
-OVERLAY_STYLES = ("current", "osd")
+OVERLAY_STYLES = ("current", "osd", "off")
+TITLE_LIMIT, DESCRIPTION_LIMIT = 100, 5000
 TITLE_LINE_CHARS = 10
 TITLE_MAX_LINES = 2
 
@@ -60,6 +63,7 @@ class Config:
     ffprobe_path: Path | None = None
     overlay_style: str = "osd"
     trim_idle: bool = True
+    import_erase: bool = True
 
 
 class _Track(Protocol):
@@ -130,14 +134,10 @@ def parse_aspect(aspect: str) -> Fraction:
     raise ConfigError(f"aspect must be a positive W:H ratio, got {aspect!r}.")
 
 
-def load_config(path: Path) -> Config:
+def _load_yaml(path: Path, text: str) -> Config:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ConfigError(
-            f"Configuration file missing ({path}). Copy config.example.yaml to config.yaml."
-        ) from exc
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise ConfigError(f"Cannot read configuration file {path}: {exc}") from exc
 
     if data is None:
@@ -175,12 +175,140 @@ def load_config(path: Path) -> Config:
     return cfg
 
 
+def _read_config(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except FileNotFoundError as exc:
+        raise ConfigError(
+            f"Configuration file missing ({path}). Copy config.example.yaml to config.yaml."
+        ) from exc
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"Cannot read configuration file {path}: {exc}") from exc
+
+
+def load_config(path: Path) -> Config:
+    return _load_yaml(path, _read_config(path))
+
+
+_LINE_BREAK = r"\r\n|[\r\n\x85\u2028\u2029]"
+
+
+def _block_scalar_suffix(text: str) -> str:
+    # PyYAML includes the header comment and trailing blank lines in the scalar's marks.
+    header = re.split(_LINE_BREAK, text, maxsplit=1)[0]
+    comment = re.sub(r"^[|>][1-9+-]*", "", header)
+    trailing = re.search(rf"(?:(?:{_LINE_BREAK})[ \t]*)+\Z", text)
+    return comment + (trailing[0] if trailing else "")
+
+
+def _scalar_edit(text, key, node, syntax, value):
+    if not isinstance(node, yaml.ScalarNode):
+        raise ConfigError(f"Only scalar values can be edited ({key.value}).")
+    end = key.end_mark.index
+    position = next(i for i, token in enumerate(syntax) if token.end_mark.index > end)
+    separator = syntax[position]
+    if not isinstance(separator, tokens.ValueToken):
+        return end, end, ": " + value
+    token = syntax[position + 1]
+    if isinstance(token, (tokens.AnchorToken, tokens.AliasToken, tokens.TagToken)):
+        raise ConfigError(f"Cannot edit a YAML anchor, alias or tag ({key.value}).")
+    if token.start_mark.index >= node.end_mark.index:
+        end = separator.end_mark.index
+        return end, end, " " + value
+    start, end = token.start_mark.index, node.end_mark.index
+    suffix = _block_scalar_suffix(text[start:end]) if node.style in ("|", ">") else ""
+    return start, end, value + suffix
+
+
+def _edit_yaml(text: str, changes: dict) -> str:
+    root = yaml.compose(text)
+    syntax = list(yaml.scan(text))
+    mapping = root if isinstance(root, yaml.MappingNode) else None
+    if mapping is None and root is not None and root.tag != "tag:yaml.org,2002:null":
+        raise ConfigError("The configuration must contain a mapping of keys to values.")
+    existing = {key.value: (key, node) for key, node in mapping.value
+                if isinstance(key, yaml.ScalarNode)} if mapping is not None else {}
+    edits = []
+    missing = []
+    field_types = get_type_hints(Config)
+    for key, value in changes.items():
+        if key not in field_types:
+            raise ConfigError(f"Unknown configuration key {key!r}.")
+        if isinstance(value, Path):
+            value = str(value)
+        if field_types[key] == list[str] or type(value) not in (str, bool, int, float, type(None)):
+            raise ConfigError(f"Only scalar values can be edited ({key}).")
+        # Keep new values on one line. Quoting also keeps YAML keywords in strings literal.
+        encoded = yaml.safe_dump(
+            value, default_flow_style=True, default_style='"' if isinstance(value, str) else None,
+            allow_unicode=True, width=float("inf"),
+        ).removesuffix("\n...\n").removesuffix("\n")
+        if key in existing:
+            edits.append(_scalar_edit(text, *existing[key], syntax, encoded))
+        else:
+            missing.append(f"{key}: {encoded}")
+    if missing:
+        if mapping is not None and mapping.flow_style:
+            before_end = next(i for i, token in enumerate(syntax) if token.end_mark.index == mapping.end_mark.index
+                              and isinstance(token, tokens.FlowMappingEndToken))
+            at = syntax[before_end].start_mark.index
+            comma = ", " if existing and not isinstance(syntax[before_end - 1], tokens.FlowEntryToken) else ""
+            edits.append((at, at, comma + ", ".join(missing)))
+        elif root is not None and mapping is None and root.start_mark.index != root.end_mark.index:
+            edits.append((root.start_mark.index, root.end_mark.index, "{" + ", ".join(missing) + "}"))
+        else:
+            newline = re.search(_LINE_BREAK, text)
+            ending = newline[0] if newline else "\n"
+            at = next((token.start_mark.index for token in syntax if isinstance(token, tokens.DocumentEndToken)),
+                      len(text))
+            indent = " " * next(iter(existing.values()))[0].start_mark.column if existing else ""
+            prefix = "" if not text[:at].lstrip("\ufeff") or re.search(rf"(?:{_LINE_BREAK})\Z", text[:at]) else ending
+            edits.append((at, at, prefix + "".join(f"{indent}{line}{ending}" for line in missing)))
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def update_config(path: Path, changes: dict) -> None:
+    """Replace top-level YAML values in place and validate the edit before installing it."""
+    original = _read_config(path)
+    try:
+        edited = _edit_yaml(original, changes)
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise ConfigError(f"Cannot edit configuration file {path}: {exc}") from exc
+    _load_yaml(path, edited)
+    if edited == original:
+        return
+
+    try:
+        write_text_atomic(path, edited, preserve_mode=True)
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"Cannot write configuration file {path}: {exc}") from exc
+
+
+def validate_metadata(title: str | None = None, description: str | None = None) -> None:
+    """Validate either or both YouTube fields, whether generated or edited."""
+    if title is not None:
+        if not title.strip():
+            raise ConfigError("The YouTube title must not be empty.")
+        if len(title) > TITLE_LIMIT:
+            raise ConfigError(f"The YouTube title exceeds {TITLE_LIMIT} characters.")
+        if "<" in title or ">" in title:
+            raise ConfigError("The YouTube title contains a disallowed character (< or >).")
+    if description is not None:
+        try:
+            size = len(description.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ConfigError("The YouTube description must be encodable as UTF-8.") from exc
+        if size > DESCRIPTION_LIMIT:
+            raise ConfigError(f"The YouTube description exceeds {DESCRIPTION_LIMIT} UTF-8 bytes.")
+        if "<" in description or ">" in description:
+            raise ConfigError("The YouTube description contains a disallowed character (< or >).")
+
+
 def render_title(cfg: Config, n: int) -> str:
     title = _format_template(cfg.title_template, "title_template", n=n)
-    if len(title) > 100:
-        raise ConfigError("The YouTube title exceeds 100 characters.")
-    if "<" in title or ">" in title:
-        raise ConfigError("The YouTube title contains a disallowed character (< or >).")
+    validate_metadata(title=title)
     return title
 
 
@@ -210,13 +338,5 @@ def render_description(cfg: Config, n: int, tracks: Sequence[_Track], chapters: 
     )
     if block and "{chapters}" not in cfg.description_template:
         description = description.rstrip("\n") + "\n\n" + block + "\n"
-    try:
-        size = len(description.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        raise ConfigError("The YouTube description must be encodable as UTF-8.") from exc
-
-    if size > 5000:
-        raise ConfigError("The YouTube description exceeds 5000 UTF-8 bytes.")
-    if "<" in description or ">" in description:
-        raise ConfigError("The YouTube description contains a disallowed character (< or >).")
+    validate_metadata(description=description)
     return description

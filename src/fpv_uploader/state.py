@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -21,6 +22,10 @@ class VideoRecord:
     tracks: list[str]
     uploaded_at: str
     thumbnail_set: bool = False
+
+    @property
+    def url(self) -> str:
+        return f"https://youtu.be/{self.youtube_id}"
 
     @property
     def pending(self) -> str | None:
@@ -87,23 +92,27 @@ def save_state(path: Path, state: State) -> None:
 
 
 def write_json_atomic(path: Path, data: dict[str, object]) -> None:
-    """Write JSON in the same directory and replace the destination in one step."""
+    write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def write_text_atomic(path: Path, text: str, *, preserve_mode: bool = False) -> None:
+    """Flush a temporary file beside the destination before replacing it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = None
+    mode = stat.S_IMODE(path.stat().st_mode) if preserve_mode else None
+    temporary = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-        ) as output:
-            temp_path = Path(output.name)
-            json.dump(data, output, indent=2, ensure_ascii=False)
-            output.write("\n")
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(text.encode("utf-8"))
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temp_path, path)
-        temp_path = None
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+        temporary = None
     finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def file_sha256(path: Path, *, check_cancelled: Callable[[], None] = lambda: None) -> str:

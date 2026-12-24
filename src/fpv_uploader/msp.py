@@ -5,7 +5,9 @@ MSP_DATAFLASH_SUMMARY, MSP_DATAFLASH_READ (uncompressed 4096-byte blocks), and M
 The flight controller stops responding for several seconds during an erase.
 Downloads can be cancelled between USB reads.
 """
+import errno
 import struct
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +25,10 @@ STM32_VCP = (0x0483, 0x5740)  # USB serial port on STM32 boards
 
 class MspError(FpvError):
     """Communication with the flight controller failed."""
+
+
+class PortBusy(MspError):
+    """The serial port could not be opened for exclusive use."""
 
 
 class MspDisconnected(MspError):
@@ -62,7 +68,10 @@ class Msp:
         try:
             self.serial = serial.Serial(port, 115200, timeout=timeout)
         except serial.SerialException as exc:
-            raise MspError(f"Cannot open {port}: {exc}. Is Betaflight Configurator still connected?") from exc
+            # pySerial on Windows embeds repr(WinError) instead of passing its errno.
+            denied = sys.platform == "win32" and ": PermissionError(13," in str(exc)
+            error = PortBusy if denied or exc.errno in (errno.EBUSY, errno.EACCES, errno.EPERM) else MspError
+            raise error(f"Cannot open {port}: {exc}. Is Betaflight Configurator still connected?") from exc
         self.port = port
         time.sleep(0.2)
         self.serial.reset_input_buffer()

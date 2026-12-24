@@ -17,6 +17,41 @@ def format_clock(seconds: int) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
+def parse_clock(stamp: str) -> int | None:
+    units = stamp.split(":")
+    if 2 <= len(units) <= 3 and all(unit.isdecimal() and len(unit) <= 3 for unit in units):
+        return sum(int(unit) * 60 ** k for k, unit in enumerate(reversed(units)))
+    return None
+
+
+class JobObserver:
+    """Observe the current stage and provide a cancellation checkpoint."""
+
+    def stage(self, name: str) -> None:
+        pass
+
+    def progress(self, done: int, total: int) -> None:
+        pass
+
+    def message(self, text: str) -> None:
+        pass
+
+    def check(self) -> None:
+        pass
+
+
+class ConsoleObserver(JobObserver):
+    BARS = {"OPTICAL FLOW": ("Optical flow", "frames"), "FRAMES": ("Rendering", "frames"),
+            "UPLOAD": ("YouTube upload", "B")}
+
+    def __init__(self, message: Callable[[str], None] = print) -> None:
+        self.message = message
+
+    def stage(self, name: str) -> None:
+        bar = self.BARS.get(name)
+        self.progress = progress(*bar) if bar else super().progress
+
+
 def _bar(frac: float, width: int) -> str:
     filled = round(frac * width)
     return "█" * filled + "░" * (width - filled) + f" {frac * 100:3.0f}%"

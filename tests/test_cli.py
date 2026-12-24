@@ -53,8 +53,8 @@ def test_run_accepts_options_and_custom_config(
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def run(cfg: Config, *, unlisted: bool, state_path: Path | None, progress) -> int:
-        assert callable(progress)
+    def run(cfg: Config, *, unlisted: bool, state_path: Path | None, observer) -> int:
+        assert callable(observer.progress)
         assert cfg.state_file == tmp_path / "state.json"
         assert unlisted is True
         assert state_path == Path("other.json")
@@ -70,8 +70,8 @@ def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pyt
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def render(cfg: Config, *, state_path: Path | None, progress, **kwargs) -> int:
-        assert callable(progress)
+    def render(cfg: Config, *, state_path: Path | None, observer, **kwargs) -> int:
+        assert callable(observer.progress)
         assert cfg.state_file == tmp_path / "state.json"
         assert kwargs["force"] is force
         assert state_path == Path("x.json")
@@ -86,18 +86,23 @@ def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pyt
     assert main(args) == 0
 
 
-def test_publish_accepts_options_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_publish_accepts_options_and_custom_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     path = tmp_path / "custom.yaml"
     path.write_text("start_index: 42\n", encoding="utf-8")
 
-    def publish(cfg: Config, *, unlisted: bool, state_path: Path | None) -> int:
+    def publish(cfg: Config, *, unlisted: bool, state_path: Path | None, observer) -> int:
         assert cfg.start_index == 42
         assert unlisted is True
         assert state_path == Path("other.json")
+        observer.stage("UPLOAD")
+        observer.progress(8, 8)
         return 0
 
     monkeypatch.setattr("fpv_uploader.cli.pipeline.publish", publish)
     assert main(["publish", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
+    assert "YouTube upload: 100%" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("command", ["run", "render", "publish"])

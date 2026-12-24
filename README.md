@@ -10,7 +10,7 @@ Turn FPV DVR recordings into YouTube videos, on Windows and macOS.
 2. **Render.** Replace the DVR audio with music. If the flight has blackbox logs, add telemetry panels around the video.
 3. **Publish.** Upload the video to YouTube, give it the next flight number and put it at the top of a playlist.
 
-You do all three steps from one menu. You can also do each step alone. For example, import and render to get the telemetry video without YouTube.
+You can do all three steps from the ground station. You can also do each step alone. For example, import and render to get the telemetry video without YouTube.
 
 ## Install
 
@@ -29,54 +29,47 @@ Before the first video, do these steps one time:
 1. Put music files in `tracks/`, for example from the YouTube Audio Library.
 2. To publish, do the [YouTube setup](#youtube-setup).
 
-## Open the menu
+## Open the ground station
 
 - Windows: double-click `fpv-uploader.cmd`.
 - macOS: double-click `fpv-uploader.command`.
 - Terminal: run `uv run fpv-uploader tui`.
 
-![Home screen](docs/tui-home.svg)
+Use the mouse or press **1** to **4** to switch between Import, Render, Publish, and Setup.
+Press **G** to run the action shown at the bottom of the screen. Press **L** to see job messages.
+Press **?** for more keys and **Ctrl+Q** to quit.
 
-The home screen shows the status:
+### Import
 
-| Line | Meaning |
-| --- | --- |
-| Config | The configuration file. If it has an error, the menus are disabled. |
-| Drone | `detected` if the flight controller is connected by USB. |
-| SD card | The DVR card and the number of videos on it. |
-| Videos to publish | The number of videos and flight folders in `videos/`. |
-| YouTube | `authorized`, or `not authorized` (the browser opens at the first upload). |
+Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
+New clips are selected. Click a clip or press **Space** to change its selection.
+If the drone is absent, the station imports the selected clips without blackbox logs.
 
-Press **R** to refresh the status after you connect the drone or the card. Press **Ctrl+Q** to quit.
-On macOS, the menu looks better in iTerm2 or Ghostty than in Terminal.app.
+The default is to erase the copied clips after verification. The drone flash is erased only if its
+complete dump is saved and all new clips were imported. Select **Keep originals** for this import
+or change the default in Setup. Read the GO button before you start.
 
-## Menus
+Remove a device when its lamp says **Safe to unplug**. If the card cannot be ejected by the
+station, eject it in the operating system. You can cancel before erasing starts.
 
-| Menu | Item | Result |
-| --- | --- | --- |
-| Import | Import, keep originals | Creates `videos/flight_<timestamp>/` with all DVR videos and the blackbox logs. Erases nothing. |
-| Import | Import and erase | Copies and verifies the videos and logs, then deletes the copied videos and erases the flash if it has logs. Asks for confirmation. |
-| Publish | Render only (no upload) | Renders the videos from `videos/` to `output/`. Does not upload and does not move the sources. |
-| Publish | Publish unlisted | Renders, uploads as unlisted, adds to the playlist and moves the sources to `done/`. |
-| Publish | Publish public | Same, but uploads as public. Asks for confirmation. |
-| Tools | Sync tracks | Adds the new files in `tracks/` to `tracks.yaml`. |
-| Tools | YouTube authorization | Authorizes YouTube access and shows the channel name. |
-| Tools | List playlists | Shows your playlists and their IDs. |
+### Link and render
 
-## A typical session
+If a folder contains several clips and a blackbox dump, open **Link logs**. Select a log or a
+power-cycle row and press the number of the clip. Click or press **Space** to cycle through clips.
+Use **X** to unassign logs and **U** to undo. Confirm the names of clips that will have no logs.
 
-1. Connect the drone by USB. Put the DVR SD card in the computer.
-2. Close Betaflight Configurator. Otherwise the serial port is busy.
-3. Open the menu. Make sure that **Drone** and **SD card** are detected. If not, press **R**.
-4. Select **Import › Import and erase**. Disconnect the drone when you see *Drone: safe to unplug*. Remove the card when you see *SD card: safe to remove*. If the tool tells you to eject the card, eject it in the operating system first.
-5. If the import has several videos and blackbox logs, use the [link command](#link-blackbox-logs-to-videos) before you publish.
-6. Select **Publish now**, then **Publish public** or **Publish unlisted**.
+Choose OSD or Classic telemetry panels and select whether to trim idle phases. Choose **Off**
+for a render without telemetry. The report shows the soundtrack. **Reroll soundtrack** renders the
+recording again. To stop a render, press **Escape** or select **Stop render**.
 
-The task screen shows the progress. A flight folder takes some minutes: the tool synchronizes the video, then renders each frame.
+### Publish
 
-![Render task](docs/tui-render.svg)
+Sign in and select a playlist in Setup. In Publish, check the flight number, thumbnail, and visibility.
+You can edit the title and description. Public uploads ask for confirmation. If the flight number
+changes, review the new preview and check your edits before you publish.
 
-To stop a task, press **Escape** or select **Stop**. You can start the task again later. It skips the videos that are already published. You cannot stop an import.
+If the thumbnail or playlist step fails after an upload, select **Resume** to finish it.
+After publication, press **O** to open the video.
 
 ## Sources
 
@@ -94,9 +87,9 @@ After the upload, the tool moves each source (or the full flight folder) to `don
 
 ## Import from the SD card
 
-The tool checks that there is enough free space for all the videos and the used blackbox flash before copying. It puts the videos in one flight folder. If file names collide, the tool adds the SD card subfolder name to every video name to preserve the card's order.
+The tool checks that there is enough free space for all the videos and the used blackbox flash before copying. It puts the videos in one flight folder. If file names collide, the tool adds the SD card subfolder name to every video name and adds numeric prefixes when needed to preserve the card's order and keep the names unique.
 
-Use `fpv-uploader import --keep` to keep the originals. On macOS, the tool ejects a mounted card when it no longer needs it. With `--keep`, this can happen while the drone is still connected and the log download is in progress.
+Set `import_erase: false` to keep originals by default. Use `fpv-uploader import --keep` to keep them for one import. On macOS, the tool ejects a mounted card when it no longer needs it. With `--keep`, this can happen while the drone is still connected and the log download is in progress.
 
 Use `fpv-uploader import --no-blackbox` to import videos without the drone. Add `--keep` to keep the videos on the card.
 
@@ -164,6 +157,8 @@ YouTube can require a [verified channel](https://www.youtube.com/verify) for cus
 
 After a render passes its checks, the tool saves a JSON file next to the MOV in `output/`. Keep both files to reuse the render. `publish` uploads ready renders. `run` reuses ready renders and renders the other sources. If the source or render settings change, run `render` again or use `run`.
 
+The terminal shows an upload progress bar with bytes sent, transfer speed, and estimated time remaining. Redirected output shows percentage updates.
+
 The tool makes a new thumbnail from the source with the final flight number before each upload.
 The state file (`state.json`) records each source by its SHA-256 hash.
 If an upload fails before the tool saves it in the state file, use `publish` or `run` to retry with the same render. If YouTube received the file before the interruption, the retry can upload a duplicate.
@@ -183,7 +178,7 @@ Do these steps one time, in the [Google Cloud Console](https://console.cloud.goo
 3. **Configure the consent screen.** Open **Google Auth platform › Branding** and click **Get Started**. Enter the app name and your email. Select the **External** audience.
 4. **Add a test user.** In **Audience › Test users**, add the Gmail account of the channel. Keep the status **Testing**.
 5. **Create the OAuth client.** In **Clients › Create Client**, select **Desktop app**. Download the JSON file immediately: Google shows the secret only one time. Save it as `client_secret.json` in the repository folder.
-6. **Authorize.** In the menu, select **Tools › YouTube authorization**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
+6. **Authorize.** In Setup, select **Sign in to YouTube**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
 7. **Select the playlist.** Select **Tools › List playlists**. Copy the playlist ID into `playlist_id` in `config.yaml`.
 
 In **Testing** status, the authorization expires after 7 days. The tool then opens the browser again. Authorize again and the task continues.
@@ -197,26 +192,26 @@ In **Testing** status, the authorization expires after 7 days. The tool then ope
 | A track has no entry in `tracks.yaml`. | Select **Tools › Sync tracks**. |
 | The YouTube quota is exceeded. | Wait for the daily reset. The default upload limit is 100 uploads per day for each API project. See [YouTube API quotas](https://developers.google.com/youtube/data/determine_quota_cost). |
 | The synchronization fails. | Make sure that the video and the logs come from the same flight session. |
-| The drone or the SD card is not detected. | Close Betaflight Configurator. Press **R**. If it still fails, use the command line with `--port` and `--sd`. |
+| The drone or the SD card is not detected. | Close Betaflight Configurator and check the connection. The station checks again automatically. If it still fails, use `--port` or `--sd` on the command line. |
 
 ## Command line
 
-Each menu item runs a command. You can run the same commands in a terminal with `uv run fpv-uploader <command>`.
+You can also run the commands below in a terminal with `uv run fpv-uploader <command>`.
 
-| Command | Menu item or action |
+| Command | Action |
 | --- | --- |
 | `import --keep` | Import, keep originals |
-| `import` | Import and erase |
+| `import` | Import using the erase setting in the configuration. |
 | `import --no-blackbox` | Import the videos without the drone. |
 | `link FOLDER [VIDEO=LOGS ...]` | List or link the logs for a folder. |
 | `render` | Render missing videos without uploading. |
-| `publish` | Publish finished renders (command line only). |
+| `publish` | Publish finished renders and resume pending steps. |
 | `run --unlisted` | Publish unlisted. Render as needed. |
 | `run` | Publish public. Render as needed. |
 | `tracks sync` | Sync tracks |
 | `auth` | YouTube authorization |
 | `playlists` | List playlists |
-| `tui` | Opens the menu. |
+| `tui` | Opens the ground station. |
 
 Options:
 

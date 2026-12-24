@@ -22,8 +22,9 @@ crossfade_seconds: 5             # crossfade between tracks (0 joins them direct
 fade_out_seconds: 3
 audio_bitrate: 192k
 aspect: "4:3"
-overlay_style: osd               # osd (analog OSD look) | current
+overlay_style: osd               # osd (analog OSD look) | current (Classic) | off
 trim_idle: true                  # Cut idle phases from flight folders using blackbox data.
+import_erase: true               # Erase originals after import verification. --keep overrides this.
 
 playlist_id: null                # required to publish; see `fpv-uploader playlists`
 category_id: "22"

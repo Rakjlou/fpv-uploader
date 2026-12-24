@@ -22,9 +22,9 @@ uv run fpv-uploader link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every vid
 uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-uploader auth                  # authorize YouTube access
 uv run fpv-uploader playlists             # list YouTube playlists
-uv run fpv-uploader tui                   # open the interactive menu
+uv run fpv-uploader tui                   # open the ground station
 uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
-uv run python scripts/tui_screenshots.py  # regenerate the README's TUI screenshots in docs/
+.venv/bin/python scripts/tui_screenshots.py  # capture the ground station views in docs/
 ```
 
 Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
@@ -35,20 +35,33 @@ The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.
 
 `cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
 
-`tui.py` is a terminal front-end that runs each CLI task as a child process. **When a change affects what the TUI shows** (labels, menus, layout, status lines, the render output), run `scripts/tui_screenshots.py` and commit the updated `docs/tui-*.svg` with the change. Update `RENDER_OUTPUT` in the script if the render messages change.
+**Ground station (`tui/`).** `station.py` runs the CLI backend in workers and applies queued updates in
+`Station.tick`. The views only display station state. Config and saved state arrive before the library
+scan so device detection and sign-in can start while sources are hashed. Source digests and durations
+are cached by device, inode, size and modification time, including across link renames. The card has
+a separate revision for changes to the imported-video index. Polling checks the mount during an
+import. Import, render and publish can run together, with exclusive render, link and publish access to
+each recording. Import handoff follows the imported folders through linking. Use the stub station in
+`scripts/tui_screenshots.py` to capture the six review views.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
-- `sources.discover` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`, never by file date).
+- `sources.scan` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`). It returns usable sources, notes, folders ready for linking, and errors by path. The CLI uses `sources.discover` to require all folders to be usable before processing.
 - A lone video is a plain source.
 - A folder holding exactly one video plus `.bbl`/`.bfl` logs is a **flight folder**, which gets the telemetry overlay.
 - A folder of videos without logs is processed as plain videos.
 - Ambiguous folders (several videos with logs, or logs without a video) abort the run before any processing. For several videos with logs, use `link` to make separate sources.
 
-The commands share `render_source` and `publish_source`. A render writes its JSON sidecar atomically after video verification. Reuse requires a matching source SHA-256, MOV size, and render settings. `render` skips reusable renders unless `--force` is set. Before each render, `render` and `run` take the highest soundtrack cursor from local state and the listed sources' sidecars. `publish` uploads ready renders. `run` renders as needed and publishes.
+The CLI and station share `render_source`, `preview_with_thumbnail` and `publish_source`. A job
+observer receives stages, progress and messages and checks for cancellation. A stopped render kills
+ffmpeg and removes partial output. A verified render gets an atomic sidecar and can get a provisional
+thumbnail. `source_status` uses that sidecar and saved upload state to identify a reusable render,
+unfinished upload steps or a published source still pending archive. Reuse also requires matching
+settings. Before each render, `render` and `run` take the highest soundtrack cursor from local state
+and the listed sources' sidecars.
 
 **State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload (with the audio cursor), after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV, JPEG, and sidecar are removed.
 
-**Flight numbering is shared across computers.** Before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from the target playlist and local records, plus 1, with `start_index` as the floor. Publishing builds the title and description from the current templates and generates a new thumbnail with the final number and saved trim timeline. `render` uses provisional numbers from local state and `start_index`.
+**Flight numbering is shared across computers.** Before each upload, `pipeline.next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from the target playlist and local records, plus 1, with `start_index` as the floor. `preview_publish` builds an editable title and description from the current templates, playlist titles and local state. `publish_source` accepts a privacy string and an optional preview. It checks the number again, validates the text, and generates a new thumbnail with the final number and saved trim timeline. `render` uses provisional numbers from local state and `start_index`.
 
 **Two render paths in `render.py`**:
 - Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.
@@ -64,16 +77,20 @@ The commands share `render_source` and `publish_source`. A render writes its JSO
 
 **`import` (`importer.py` + `msp.py`)**:
 1. Finds the DVR SD card (`DCIM/…/PICTxxxx.AVI`) and opens the flight controller over USB serial (MSP v2, VID 0483/PID 5740). `_removable_roots()` checks Windows drive letters or macOS `/Volumes`. Use `--sd` to specify the card or `--no-blackbox` to skip the drone.
-2. Checks free space for every video and the used flash, then makes a hidden temporary folder in `videos/`. If any name collides without regard to case, every video gets its SD card subfolder name as a prefix and numbers are added where needed to preserve order and uniqueness.
-3. Runs a worker for the card and, if the flash has logs, one for the drone. The card worker copies one video at a time and reads each copy back to check its SHA-256. The drone worker checks the flash size, re-reads both ends, and decodes the logs. The import console keeps both bars on one terminal line and prints percentage lines when redirected to the TUI.
-4. After every copy is verified, renames the temporary folder to `flight_<timestamp>/`, deletes the copied videos, and then erases the flash if it had logs. With `--keep`, it leaves the originals in place. On macOS, it ejects a mounted card after verification with `--keep` or after deletion otherwise. The drone port closes after all work on it ends.
+2. Checks free space for the selected videos and the used flash, then makes a hidden temporary folder in `videos/`. The CLI selects every video. If any name collides without regard to case, every selected video gets its SD card subfolder name as a prefix and numbers are added where needed to preserve order and uniqueness.
+3. Runs a worker for the card and, if the flash has logs, one for the drone. The card worker copies one video at a time and reads each copy back to check its SHA-256. The drone worker checks the flash size, re-reads both ends, and decodes the logs. The CLI keeps both bars on one terminal line. The station displays progress in a lane for each device.
+4. After every copy is verified, renames the temporary folder to `flight_<timestamp>/` and deletes only the videos copied in this import. The station and importer use the same flash rule. Every card video must be selected or already have a name and size match in `videos/` or `done/`. The button limits what the importer may erase. With `--keep`, it leaves the originals in place. On macOS, it ejects a mounted card after verification with `--keep` or after deletion otherwise. The drone port closes after all work on it ends.
 5. Before the first deletion, a transfer error or Ctrl+C cancels the workers. The importer joins them before removing any incomplete folder. If deletion fails, the verified copies stay in place and the flash keeps its logs.
+
+`run_import` reports device phases, deleted clips and an empty flash. An import failure carries the erase result. A card becomes safe after ejection, and a drone becomes safe once its port closes and no erase is pending. `probe_drone` reads the identity and flash summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 
 **`link` (`link.py`)**:
 - `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
 - `apply_links` validates the complete mapping and checks the target folders. It writes the selected raw log bytes in flash order, renames the videos into numbered folders, then archives the full dump in `done/<folder>/`. If a step fails, it reverses the moves. It removes the original folder only when it has no visible entries left.
 
-**YouTube (`youtube.py`)**: OAuth desktop flow using `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. On a `RefreshError` the tool reopens the browser flow by itself. Tests mock the whole API: no test touches the network.
+**YouTube (`youtube.py`)** uses the OAuth desktop flow with `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. `authorization` checks saved credentials and can refresh them without opening the browser. The explicit OAuth flow runs through `get_credentials`. Upload progress reports bytes sent and total bytes. The pipeline saves the returned video ID before forwarding the completion update. Tests mock the API.
+
+**Configuration (`config.py`)** uses the same validation for loading a file and editing it with `update_config`. Edits use YAML marks to replace top-level scalar values, including block scalars, and preserve comments and surrounding text. Config and upload state share the atomic write helper.
 
 ## Working method
 
@@ -87,7 +104,7 @@ codex exec -m gpt-6.2-sol -s workspace-write -C <repo> -o <scratchpad>/codex-out
 
 The brief states the exact scope, the files to touch, what not to touch, and "do not commit". `-o` saves Codex's final summary to a file.
 
-**On Windows, Codex cannot run the test suite in its sandbox; Claude runs it.** The `workspace-write` sandbox blocks pytest's `tmp_path` (PermissionError, even with `--add-dir` for `%TEMP%` and the uv cache) and the named pipes that the TUI tests' asyncio subprocesses need. Only `danger-full-access` would work, and we do not use it. So the brief says "do not run the full test suite", and Claude runs `uv run pytest -q` after every Codex change. Codex may still try a single test file; if it fails on permissions, it must stop and say so instead of looking for a workaround.
+**On Windows, Codex cannot run the test suite in its sandbox; Claude runs it.** The `workspace-write` sandbox blocks pytest's `tmp_path` (PermissionError, even with `--add-dir` for `%TEMP%` and the uv cache). Only `danger-full-access` would work, and we do not use it. So the brief says "do not run the full test suite", and Claude runs `uv run pytest -q` after every Codex change. Codex may still try a single test file; if it fails on permissions, it must stop and say so instead of looking for a workaround.
 
 **Verify before using.** Check every external API, ffmpeg option or library call against its official docs (or `ffmpeg -h`, or by introspecting the installed package) before using it. Record the non-obvious reason in a comment next to the code, as in `render.py` and `youtube.py`.
 

@@ -46,49 +46,82 @@ def flight_files(folder: Path, extensions: set[str]) -> tuple[list[Path], list[P
     """List visible videos and logs in natural order, and report any subfolders."""
     try:
         children = sorted((p for p in folder.iterdir() if not is_hidden(p)), key=lambda p: natural_key(p.name))
+        videos = [p for p in children if p.suffix.casefold() in extensions and p.is_file()]
+        logs = [p for p in children if p.suffix.casefold() in BLACKBOX_EXTENSIONS and p.is_file()]
+        return videos, logs, any(p.is_dir() for p in children)
     except OSError as exc:
         raise FpvError(f"Cannot read folder {folder}: {exc}") from exc
-    videos = [p for p in children if p.suffix.casefold() in extensions and p.is_file()]
-    logs = [p for p in children if p.suffix.casefold() in BLACKBOX_EXTENSIONS and p.is_file()]
-    return videos, logs, any(p.is_dir() for p in children)
 
 
-def discover(cfg: Config) -> tuple[list[Source], list[str]]:
-    """List the sources to process. Raise an error before any processing if a folder is invalid."""
+class _InvalidFolder(FpvError):
+    """The folder was readable, but its videos and logs cannot be processed together."""
+
+
+@dataclass
+class ScanResult:
+    sources: list[Source] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    needs_link: list[Path] = field(default_factory=list)
+    errors: dict[Path, FpvError] = field(default_factory=dict)
+
+
+def _link_required(folder: Path) -> str:
+    return f"The blackbox logs in {folder.name} must be linked to its videos. Run fpv-uploader link {folder.name}."
+
+
+def scan(cfg: Config) -> ScanResult:
+    """List usable sources, linkable folders and errors independently, in natural order."""
+    result = ScanResult()
     extensions = video_extensions(cfg)
     try:
         entries = sorted(cfg.videos_dir.iterdir(), key=lambda path: natural_key(path.name))
     except OSError as exc:
-        raise FpvError(f"Cannot read videos folder {cfg.videos_dir}: {exc}") from exc
+        result.errors[cfg.videos_dir] = FpvError(f"Cannot read videos folder {cfg.videos_dir}: {exc}")
+        return result
 
-    sources: list[Source] = []
-    notes: list[str] = []
-    errors: list[str] = []
     for entry in entries:
         if is_hidden(entry):
             continue
-        if entry.is_file():
-            if entry.suffix.casefold() in extensions:
-                sources.append(Source(entry))
+        try:
+            if entry.is_file():
+                if entry.suffix.casefold() in extensions:
+                    result.sources.append(Source(entry))
+                continue
+            if not entry.is_dir():
+                continue
+            videos, logs, subfolders = flight_files(entry, extensions)
+        except OSError as exc:
+            result.errors[entry] = FpvError(f"Cannot read {entry}: {exc}")
             continue
-        if not entry.is_dir():
+        except FpvError as exc:
+            result.errors[entry] = exc
             continue
-        videos, logs, subfolders = flight_files(entry, extensions)
         if subfolders:
-            notes.append(f"{entry.name}: skipped subfolders")
+            result.notes.append(f"{entry.name}: skipped subfolders")
         if logs and len(videos) == 1:
-            sources.append(Source(videos[0], entry, logs))
+            result.sources.append(Source(videos[0], entry, logs))
         elif logs and not videos:
-            errors.append(f"{entry.name} contains blackbox logs but no video.")
+            result.errors[entry] = _InvalidFolder(f"{entry.name} contains blackbox logs but no video.")
         elif logs:
-            reason = f"The blackbox logs in {entry.name} must be linked to its videos. Run fpv-uploader link {entry.name}."
-            if len(logs) != 1:
-                reason += " Linking requires one complete blackbox dump."
-            errors.append(reason)
+            if len(logs) == 1:
+                result.needs_link.append(entry)
+            else:
+                result.errors[entry] = _InvalidFolder(_link_required(entry) + " Linking requires one complete blackbox dump.")
         elif videos:
-            sources.extend(Source(video, entry) for video in videos)
+            result.sources.extend(Source(video, entry) for video in videos)
         else:
-            notes.append(f"{entry.name}: skipped folder with no video files")
+            result.notes.append(f"{entry.name}: skipped folder with no video files")
+    return result
+
+
+def discover(cfg: Config) -> tuple[list[Source], list[str]]:
+    """Require every source folder to be usable before the CLI starts processing."""
+    result = scan(cfg)
+    for error in result.errors.values():
+        if not isinstance(error, _InvalidFolder):
+            raise error
+    errors = {**result.errors, **{folder: _link_required(folder) for folder in result.needs_link}}
     if errors:
-        raise FpvError("Invalid videos folder. Nothing was processed.\n" + "\n".join(f"  - {e}" for e in errors))
-    return sources, notes
+        details = "\n".join(f"  - {errors[path]}" for path in sorted(errors, key=lambda p: natural_key(p.name)))
+        raise FpvError(f"Invalid videos folder. Nothing was processed.\n{details}")
+    return result.sources, result.notes

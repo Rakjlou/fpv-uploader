@@ -20,6 +20,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .console import JobObserver
 from .errors import FpvError
 from .flightdata import Flight
 from .media import run_ffprobe
@@ -86,9 +87,10 @@ def video_frame_times(ffprobe: Path, video: Path) -> np.ndarray:
 
 
 def compute_flow(
-    ffmpeg: Path, video: Path, pts: np.ndarray, progress: Callable[[int, int], None] | None = None
+    ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver()
 ) -> np.ndarray:
     """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°)."""
+    observer.check()
     command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0", "-fps_mode", "passthrough",
                "-vf", f"scale={FLOW_W}:{FLOW_H},format=gray", "-f", "rawvideo", "-"]
     mask = np.full((FLOW_H, FLOW_W), 255, np.uint8)
@@ -126,8 +128,12 @@ def compute_flow(
                 rows.append((pts[index - 1], pts[index], dx, dy, ang))
             prev = img
             index += 1
-            if progress is not None and index % 30 == 0:
-                progress(index, len(pts))
+            if index % 30 == 0:
+                observer.check()
+                observer.progress(index, len(pts))
+    except BaseException:
+        proc.kill()
+        raise
     finally:
         proc.stdout.close()
         code = proc.wait()
@@ -138,8 +144,8 @@ def compute_flow(
         raise SyncError(f"ffmpeg failed while reading {video}: {stderr.strip()[-500:]}")
     if index != len(pts):
         raise SyncError(f"Decoded {index} frame(s) for {len(pts)} timestamp(s). The video cannot be used.")
-    if progress is not None:
-        progress(index, len(pts))
+    observer.check()
+    observer.progress(index, len(pts))
     return np.array(rows, dtype=float).reshape(-1, 5)
 
 
@@ -477,27 +483,29 @@ def find_clock(flow: np.ndarray, flights: list[Flight], out: Callable[[str], Non
 
 
 def synchronize(
-    flow: np.ndarray, cycles: list[list[Flight]], out: Callable[[str], None] = print
+    flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver()
 ) -> tuple[list[Flight], ClockModel]:
     """Return all armings on one timeline for both the overlay and chapters.
 
     Search the full recording independently for every power cycle. Restricting the
     next search to the remaining video could hide a rival or a conflict in flash order.
     """
+    observer.check()
     if len(cycles) == 1:
         flights = cycles[0]
-        clock = find_clock(flow, flights, out)
+        clock = find_clock(flow, flights, observer.message)
         start_note = "after" if clock.offset > 0 else "before"
-        out(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
+        observer.message(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
             f"clock drift {clock.drift * 1e3:+.2f} ms/s")
         return flights, clock
 
     aligned = []
     for i, cycle in enumerate(cycles, 1):
+        observer.check()
         label = f"Power cycle {i}/{len(cycles)}"
-        out(f"    {label} ({len(cycle)} arming(s))")
+        observer.message(f"    {label} ({len(cycle)} arming(s))")
         try:
-            clock = find_clock(flow, cycle, out)
+            clock = find_clock(flow, cycle, observer.message)
         except SyncError as exc:
             raise SyncError(f"{label}: {exc}") from exc
 
@@ -510,7 +518,7 @@ def synchronize(
         mapped = [replace(f, t=clock.to_video(f.t)) for f in cycle]
         if mapped[0].end <= flow[0, 0] or mapped[-1].start >= flow[-1, 1]:
             raise SyncError(f"{label}: some armings fall outside the recording.")
-        out(f"    Power-on at {boot:+.2f} s, armings from {mapped[0].start:.2f} to {mapped[-1].end:.2f} s")
+        observer.message(f"    Power-on at {boot:+.2f} s, armings from {mapped[0].start:.2f} to {mapped[-1].end:.2f} s")
         aligned.extend(mapped)
     # Only the timestamps were transformed. No samples are generated in the gaps.
     return aligned, ClockModel(0.0, 0.0)

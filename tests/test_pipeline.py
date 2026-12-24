@@ -4,6 +4,7 @@ import shutil
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,8 +13,9 @@ import pytest
 import yaml
 from PIL import Image
 
-from fpv_uploader import pipeline, thumbnail
-from fpv_uploader.config import Config
+from fpv_uploader import flightdata, pipeline, render as render_module, sync, thumbnail
+from fpv_uploader.config import Config, ConfigError
+from fpv_uploader.console import ConsoleObserver, JobObserver, ProgressFn
 from fpv_uploader.errors import FpvError
 from fpv_uploader.overlay import FPS
 from fpv_uploader.state import State, VideoRecord, file_sha256, load_state, save_state
@@ -47,15 +49,19 @@ class FakeYouTubeClient(YouTubeClient):
         description: str,
         privacy: str,
         cfg: Config,
-        progress: Callable[[str], None] = print,
+        progress: ProgressFn | None = None,
     ) -> str:
         assert path.is_file()
+        if progress is not None:
+            progress(0, path.stat().st_size)
         self.uploads.append((path.stem, title, privacy))
         if len(self.uploads) == self.fail_upload_at:
             raise FpvError("Simulated upload failure")
         video_id = f"video-{path.stem}"
         self._uploaded_titles[video_id] = title
         self.events.append(("upload", video_id))
+        if progress is not None:
+            progress(path.stat().st_size, path.stat().st_size)
         return video_id
 
     def set_thumbnail(self, video_id: str, path: Path) -> None:
@@ -139,7 +145,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
         assert not cfg.output_dir.exists()
         return client
 
-    assert pipeline.run(cfg, client_factory=connect, rng=random.Random(0), out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=connect, rng=random.Random(0), observer=ConsoleObserver(messages.append)) == 0
 
     stems = [Path(name).stem for name in names]
     assert client.uploads == [(stem, f"Air75II - Flight #{i}", "public") for i, stem in enumerate(stems, 25)]
@@ -168,7 +174,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
 
     second_client = FakeYouTubeClient()
     messages.clear()
-    assert pipeline.run(cfg, client_factory=lambda _: second_client, out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: second_client, observer=ConsoleObserver(messages.append)) == 0
     assert second_client.uploads == second_client.playlist_calls == second_client.playlist_title_calls == []
     assert any("No videos to process" in message for message in messages)
 
@@ -278,7 +284,7 @@ def test_render_advances_provisional_index_and_cursor_without_saving_state(
     monkeypatch.setattr(thumbnail, "video_duration", lambda *args: pytest.fail("Thumbnail probed a known duration"))
     monkeypatch.setattr(pipeline.youtube, "connect", lambda _: pytest.fail("Attempted to connect to YouTube"))
 
-    assert pipeline.render(cfg, out=messages.append) == 0
+    assert pipeline.render(cfg, observer=ConsoleObserver(messages.append)) == 0
 
     assert not cfg.state_file.exists()
     assert not cfg.done_dir.exists()
@@ -294,7 +300,7 @@ def test_render_advances_provisional_index_and_cursor_without_saving_state(
         tracklist = "\n".join(f"- {tracks[j % 3].title} — Test" for j in range(i, i + 4))
         assert f"Flight {25 + i}\n{tracklist}" in messages
         render_message = f"Rendered video: {cfg.output_dir / Path(name).with_suffix('.mov')}"
-        jpeg = cfg.output_dir / Path(name).with_suffix(".jpg")
+        jpeg = pipeline.thumbnail_path(cfg.output_dir / name)
         assert messages[messages.index(render_message) + 1] == f"Thumbnail: {jpeg}"
         with Image.open(jpeg) as image:
             assert image.format == "JPEG"
@@ -416,7 +422,7 @@ def test_already_done_source_is_only_moved_and_collisions_are_preserved(
 
     retry = FakeYouTubeClient()
     messages: list[str] = []
-    assert pipeline.run(cfg, client_factory=lambda _: retry, out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: retry, observer=ConsoleObserver(messages.append)) == 0
     assert not source.exists()
     assert file_sha256(cfg.done_dir / "PICT2 (2).AVI") == file_sha256(done_file)
     assert collision.read_bytes() == b"collision"
@@ -438,7 +444,7 @@ def test_flight_folders_are_processed_and_archived(
     (cfg.videos_dir / "PICT2.AVI").rename(plain / "PICT2.AVI")
     prepared = []
 
-    def fake_prepare(ffmpeg, ffprobe, source, duration, config, out, progress):
+    def fake_prepare(ffmpeg, ffprobe, source, duration, config, observer):
         prepared.append(source.relative)
         return None, "0:00 Intro\n0:12 Flight 1\n0:30 Flight 2"
 
@@ -447,13 +453,13 @@ def test_flight_folders_are_processed_and_archived(
     descriptions = []
     upload = client.upload
 
-    def capture(path, title, description, privacy, config, progress=print):
+    def capture(path, title, description, privacy, config, progress=None):
         descriptions.append(description)
         return upload(path, title, description, privacy, config, progress)
 
     client.upload = capture
     messages: list[str] = []
-    assert pipeline.run(cfg, client_factory=lambda _: client, rng=random.Random(0), out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client, rng=random.Random(0), observer=ConsoleObserver(messages.append)) == 0
 
     assert prepared == ["flight_a/PICT1.AVI"]
     assert [stem for stem, _, _ in client.uploads] == ["flight_a_PICT1", "flight_b_PICT2"]
@@ -510,7 +516,7 @@ def test_trimmed_flight_uses_output_duration_for_soundtrack_and_thumbnail(
 def mock_media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Config, Mock, Mock]:
     cfg = _pipeline_config(tmp_path)
     tracks = [Track(f"{name}.mp3", name, "Test", 60, "youtube-audio-library") for name in "ABC"]
-    monkeypatch.setattr(pipeline, "_render_tracks", lambda *_: tracks)
+    monkeypatch.setattr(pipeline, "render_tracks", lambda *_: tracks)
     monkeypatch.setattr(pipeline, "resolve_binaries", lambda _: (Path("ffmpeg"), Path("ffprobe")))
     monkeypatch.setattr(pipeline, "video_duration", lambda *_: 40)
 
@@ -528,6 +534,167 @@ def mock_media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Config,
     monkeypatch.setattr(pipeline, "render_video", render)
     monkeypatch.setattr(thumbnail, "write", write)
     return cfg, render, write
+
+
+def test_source_status_reports_saved_render_and_publish_state(mock_media) -> None:
+    cfg, _, _ = mock_media
+    item = pipeline.Source(cfg.videos_dir / "PICT1.AVI")
+    item.video.touch()
+    digest = file_sha256(item.video)
+    state = State(audio_cursor=0)
+    assert pipeline.source_status(cfg, state, item, digest) == pipeline.SourceStatus(pipeline.SourceState.NOT_RENDERED)
+    pipeline.render(cfg)
+    cfg.trim_idle = False
+    status = pipeline.source_status(cfg, state, item, digest)
+    assert status.status == pipeline.SourceState.RENDERED and status.record is None
+    assert status.sidecar is not None and not status.sidecar.matches_settings(cfg)
+
+    record = VideoRecord(item.relative, 25, "Flight", "id", None, [], "today")
+    state.videos[digest] = record
+    pipeline.render_path(cfg, item.output_name).unlink()
+    status = pipeline.source_status(cfg, state, item, digest)
+    assert status.status == pipeline.SourceState.UPLOAD_PENDING
+    assert status.record is record and status.record.pending == "thumbnail"
+    assert status.sidecar is not None
+    record.thumbnail_set = True
+    assert pipeline.source_status(cfg, state, item, digest).record.pending == "playlist addition"
+    record.playlist_item_id = "entry"
+    assert pipeline.source_status(cfg, state, item, digest).status == pipeline.SourceState.ARCHIVE_PENDING
+
+
+@pytest.mark.parametrize("change", ["edited", "playlist", "local", "title", "description", "blank title"])
+def test_publish_preview_rechecks_number_and_validates_edits(mock_media, capsys, change) -> None:
+    cfg, _, write = mock_media
+    item = pipeline.Source(cfg.videos_dir / "PICT1.AVI")
+    item.video.touch()
+    digest = file_sha256(item.video)
+    pipeline.render(cfg)
+    capsys.readouterr()
+    write.reset_mock()
+    state = State(audio_cursor=0, videos={
+        "other": VideoRecord("PICT0.AVI", 40, "Earlier", "earlier", None, [], "today"),
+    })
+    sidecar = pipeline.source_status(cfg, state, item, digest).sidecar
+    client = FakeYouTubeClient(["Air75II - Flight #38"])
+    client.upload = Mock(wraps=client.upload)
+    preview = pipeline.preview_publish(cfg, sidecar, client.titles, state)
+    assert preview.index == 41 and preview.title == "Air75II - Flight #41"
+    assert "— Test" in preview.description and capsys.readouterr().out == ""
+    preview.title = "My edited flight #41"
+    preview.description = "My edited description\nSecond line"
+    if change == "playlist":
+        client.titles.append("Air75II - Flight #45")
+    elif change == "local":
+        state.videos["other"].index = 45
+    elif change == "title":
+        preview.title += "<"
+    elif change == "description":
+        preview.description = "é" * 2501
+    elif change == "blank title":
+        preview.title = " "
+
+    def publish():
+        return pipeline.publish_source(cfg, item, digest, state=state, state_path=cfg.state_file, client=client,
+                                       privacy="private", sidecar=sidecar, preview=preview)
+
+    if change == "edited":
+        assert publish().title == preview.title
+        assert client.upload.call_args.args[1:4] == (preview.title, preview.description, "private")
+        assert write.call_args.args[3] == 41
+    else:
+        error = pipeline.StalePublishPreview if change in {"playlist", "local"} else ConfigError
+        with pytest.raises(error):
+            publish()
+        client.upload.assert_not_called()
+        write.assert_not_called()
+        assert not cfg.state_file.exists()
+
+
+def test_cancellation_at_upload_completion_saves_the_video_id_for_resume(mock_media) -> None:
+    cfg, _, _ = mock_media
+    item = pipeline.Source(cfg.videos_dir / "PICT1.AVI")
+    item.video.touch()
+    digest = file_sha256(item.video)
+    pipeline.render(cfg)
+    client = FakeYouTubeClient()
+
+    class StopAtCompletion(JobObserver):
+        def stage(self, name):
+            assert name == "PREPARE THUMBNAIL" or name == "UPLOAD"
+            self.name = name
+
+        def progress(self, done, total):
+            assert self.name == "UPLOAD"
+            if done == total:
+                raise FpvError("Cancelled")
+
+    with pytest.raises(FpvError, match="Cancelled"):
+        pipeline.publish(cfg, client_factory=lambda _: client, observer=StopAtCompletion())
+    record = load_state(cfg.state_file).videos[digest]
+    assert record.youtube_id == "video-PICT1" and record.pending == "thumbnail"
+    assert pipeline.publish(cfg, client_factory=lambda _: client) == 0
+    assert len(client.uploads) == 1
+
+
+@pytest.mark.parametrize("step", ["OPTICAL FLOW", "FRAMES"])
+def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_path, monkeypatch, step) -> None:
+    cfg = _pipeline_config(tmp_path)
+    item = pipeline.Source(cfg.videos_dir / "PICT1.AVI", logs=[tmp_path / "blackbox.bbl"])
+    item.video.touch()
+    cfg.output_dir.mkdir()
+    output = pipeline.render_path(cfg, item.output_name)
+    sidecar = pipeline.sidecar_path(output)
+    sidecar.write_bytes(b"old metadata")
+    part = output.with_suffix(".mov.part")
+    child = Mock()
+    child.stdin = BytesIO()
+    child.stderr = BytesIO()
+    child.stdout = BytesIO(bytes(30 * sync.FLOW_W * sync.FLOW_H))
+    child.wait.side_effect = lambda: child.kill.assert_called_once()
+
+    def popen(command, **kwargs):
+        if step == "FRAMES":
+            assert Path(command[-1]) == part
+            part.touch()
+        assert not sidecar.exists()
+        return child
+
+    monkeypatch.setattr(pipeline, "video_duration", lambda *_: 1.0)
+    monkeypatch.setattr(render_module.subprocess, "Popen", popen)
+    if step == "OPTICAL FLOW":
+        monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)]])
+        monkeypatch.setattr(sync, "video_frame_times", lambda *_: list(range(30)))
+        monkeypatch.setattr(sync.cv2, "goodFeaturesToTrack", lambda *args, **kwargs: None)
+    else:
+        frames = SimpleNamespace(n_frames=30, fps=30, size=(8, 8), video_box=(0, 8, 8),
+                                 ambient=False, timeline=None, render=lambda _: bytes(8 * 8 * 3))
+        monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *_: (frames, ""))
+        monkeypatch.setattr(render_module, "probe", lambda *_: {
+            "format": {"duration": "1"}, "streams": [{"codec_type": "video", "codec_name": "mjpeg"}],
+        })
+
+    cancelled = RuntimeError("Cancelled by worker")
+
+    class StopOnProgress(JobObserver):
+        def stage(self, name):
+            self.name = name
+
+        def progress(self, done, total):
+            assert self.name == step
+            assert 0 < done <= total
+            raise cancelled
+
+    with pytest.raises(RuntimeError) as exc:
+        pipeline.render_source(
+            cfg, item, "source digest", binaries=(Path("ffmpeg"), Path("ffprobe")),
+            tracks=[Track("test.mp3", "Track", "Test", 10, "youtube-audio-library")],
+            rng=random.Random(0), audio_cursor=0, observer=StopOnProgress(),
+        )
+    assert exc.value is cancelled
+    child.wait.assert_called_once()
+    assert child.stderr.closed
+    assert (child.stdout if step == "OPTICAL FLOW" else child.stdin).closed
+    assert list(cfg.output_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize("command", ["publish", "run"])
@@ -554,14 +721,14 @@ def test_publishes_reusable_render_with_current_templates_and_final_number(
 
     cfg.title_template = "New flight {n}"
     cfg.description_template = "New description for {n}\n{tracklist}"
-    monkeypatch.setattr(pipeline, "_render_tracks", lambda *_: pytest.fail("Read tracks while reusing a render"))
+    monkeypatch.setattr(pipeline, "render_tracks", lambda *_: pytest.fail("Read tracks while reusing a render"))
     client = FakeYouTubeClient(["New flight 40"])
     client.upload = Mock(wraps=client.upload)
     messages = []
     waiting = cfg.videos_dir / "PICT2.AVI"
     if command == "publish":
         waiting.touch()
-    assert getattr(pipeline, command)(cfg, client_factory=lambda _: client, out=messages.append) == 0
+    assert getattr(pipeline, command)(cfg, client_factory=lambda _: client, observer=ConsoleObserver(messages.append)) == 0
 
     render.assert_called_once()
     assert write.call_count == 2
@@ -579,7 +746,7 @@ def test_publish_without_render_reports_how_to_prepare_one(mock_media: tuple[Con
     cfg, render, _ = mock_media
     (cfg.videos_dir / "PICT1.AVI").touch()
     messages = []
-    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with no render"), out=messages.append) == 0
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with no render"), observer=ConsoleObserver(messages.append)) == 0
     assert messages == [
         "[1/1] PICT1.AVI → not rendered",
         "Nothing is ready to publish. Run `fpv-uploader render` first.",
@@ -601,7 +768,7 @@ def test_changed_render_settings_require_a_new_render(
     assert pipeline.render(cfg) == 0
     setattr(cfg, setting, value)
     messages = []
-    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with stale render"), out=messages.append) == 0
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with stale render"), observer=ConsoleObserver(messages.append)) == 0
     assert messages[0] == "[1/1] PICT1.AVI → rendered with other settings, render it again"
     render.assert_called_once()
 
@@ -640,7 +807,7 @@ def test_publish_skips_unusable_render(mock_media: tuple[Config, Mock, Mock], da
             output.truncate(1)
 
     messages = []
-    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with damaged render"), out=messages.append) == 0
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with damaged render"), observer=ConsoleObserver(messages.append)) == 0
     assert messages[0] == "[1/1] PICT1.AVI → not rendered"
     render.assert_called_once()
 
@@ -670,7 +837,7 @@ def test_render_skips_reusable_render_unless_forced(mock_media: tuple[Config, Mo
     assert pipeline.render(cfg, rng=random.Random(1)) == 0
     first = render.call_args.args[3]
     messages = []
-    assert pipeline.render(cfg, out=messages.append) == 0
+    assert pipeline.render(cfg, observer=ConsoleObserver(messages.append)) == 0
     render.assert_called_once()
     assert "[1/1] PICT1.AVI → already rendered" in messages
 

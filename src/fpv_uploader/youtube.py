@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterator
 from http.client import HTTPException
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httplib2
 from google.auth.exceptions import RefreshError, TransportError
@@ -21,6 +21,7 @@ from googleapiclient.http import HttpRequest, MediaFileUpload
 from oauthlib.oauth2 import OAuth2Error
 
 from .config import Config
+from .console import ProgressFn
 from .errors import FpvError
 
 
@@ -35,11 +36,15 @@ _UPLOAD_ATTEMPTS = 10
 _WRITE_ATTEMPTS = 3
 
 
+class AuthorizationNeeded(FpvError):
+    """Saved credentials require a new browser sign-in."""
+
+
 class UploadError(FpvError):
     """Uploading a video to YouTube failed."""
 
 
-def _load_credentials(path: Path) -> Credentials | None:
+def _load_credentials(path: Path, notice: Callable[[str], None] | None) -> Credentials | None:
     try:
         token = json.loads(path.read_text(encoding="utf-8"))
         scopes = token.get("scopes") if isinstance(token, dict) else None
@@ -53,7 +58,8 @@ def _load_credentials(path: Path) -> Credentials | None:
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         pass
 
-    print(_REOPEN_BROWSER)
+    if notice is not None:
+        notice(_REOPEN_BROWSER)
     return None
 
 
@@ -77,22 +83,41 @@ def _save_credentials(path: Path, creds: Credentials) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def get_credentials(cfg: Config) -> Credentials:
-    creds = _load_credentials(cfg.token_file)
+def _saved_credentials(cfg: Config, notice: Callable[[str], None] | None = None) -> Credentials | None:
+    creds = _load_credentials(cfg.token_file, notice)
     if creds is not None:
         if creds.valid:
             return creds
         if creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
-            except RefreshError:
-                print(_REOPEN_BROWSER)
-            except TransportError as exc:
+            except RefreshError as exc:
+                if exc.retryable:
+                    raise FpvError(f"Cannot reach the YouTube authorization service ({exc}).") from exc
+                if notice is not None:
+                    notice(_REOPEN_BROWSER)
+            except (TransportError, OSError) as exc:
                 raise FpvError(f"Cannot reach the YouTube authorization service ({exc}).") from exc
             else:
                 _save_credentials(cfg.token_file, creds)
                 return creds
+    return None
 
+
+def authorization(cfg: Config) -> Literal["ready", "authorization needed", "client secret missing"]:
+    """Check saved authorization, refreshing it if needed, without starting the browser flow."""
+    if _saved_credentials(cfg) is not None:
+        return "ready"
+    try:
+        return "authorization needed" if cfg.client_secret_file.is_file() else "client secret missing"
+    except OSError as exc:
+        raise FpvError(f"Cannot check OAuth client configuration file {cfg.client_secret_file} ({exc}).") from exc
+
+
+def get_credentials(cfg: Config) -> Credentials:
+    creds = _saved_credentials(cfg, print)
+    if creds is not None:
+        return creds
     secret = cfg.client_secret_file
     readme = 'See "YouTube API setup" in the README.'
     try:
@@ -173,7 +198,7 @@ class YouTubeClient:
         description: str,
         privacy: str,
         cfg: Config,
-        progress: Callable[[str], None] = print,
+        progress: ProgressFn | None = None,
     ) -> str:
         body = {
             "snippet": {"title": title, "description": description, "categoryId": cfg.category_id},
@@ -189,6 +214,9 @@ class YouTubeClient:
             raise UploadError(f"Cannot read video {path} ({exc}).") from exc
 
         with media.stream():
+            total = media.size()
+            if progress is not None:
+                progress(0, total)
             request = self._service.videos().insert(
                 part="snippet,status", notifySubscribers=cfg.notify_subscribers, body=body, media_body=media
             )
@@ -210,12 +238,13 @@ class YouTubeClient:
                         ) from exc
                     self._sleep(random.random() * 2**failures)
                     continue
-                if status is not None and response is None:
-                    progress(f"YouTube upload: {int(status.progress() * 100)}%")
+                if progress is not None and status is not None and response is None:
+                    progress(status.resumable_progress, total)
 
         if "id" not in response:
             raise UploadError("YouTube returned no video ID after the upload.")
-        progress("YouTube upload: 100%")
+        if progress is not None:
+            progress(total, total)
         return response["id"]
 
     def set_thumbnail(self, video_id: str, path: Path) -> None:
@@ -298,6 +327,8 @@ class YouTubeClient:
         return channels[0]["snippet"]["title"]
 
 
-def connect(cfg: Config) -> YouTubeClient:
-    creds = get_credentials(cfg)
+def connect(cfg: Config, *, interactive: bool = True) -> YouTubeClient:
+    creds = get_credentials(cfg) if interactive else _saved_credentials(cfg)
+    if creds is None:
+        raise AuthorizationNeeded("Sign in to YouTube to continue.")
     return YouTubeClient(build("youtube", "v3", credentials=creds))

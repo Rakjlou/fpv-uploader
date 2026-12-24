@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import httplib2
 import pytest
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaUploadProgress
@@ -19,7 +19,7 @@ from fpv_uploader import youtube
 from fpv_uploader.cli import main
 from fpv_uploader.config import Config
 from fpv_uploader.errors import FpvError
-from fpv_uploader.youtube import SCOPES, UploadError, YouTubeClient, get_credentials
+from fpv_uploader.youtube import SCOPES, UploadError, YouTubeClient, authorization, get_credentials
 
 
 class FakeRequest:
@@ -107,17 +107,21 @@ def mock_flow(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return flow_factory
 
 
-@pytest.mark.parametrize(("privacy", "notify", "kids"), [("public", True, False), ("unlisted", False, True)])
+@pytest.mark.parametrize(("privacy", "notify", "kids"), [
+    ("public", True, False), ("unlisted", False, True), ("private", False, False),
+])
 def test_upload_sends_metadata_and_resumable_media(video: Path, privacy: str, notify: bool, kids: bool) -> None:
-    request = FakeRequest((MediaUploadProgress(1, 2), None), (None, {"id": "video123"}))
+    size = video.stat().st_size
+    request = FakeRequest((MediaUploadProgress(2, size), None), (None, {"id": "video123"}))
     videos = FakeResource(request)
     client = YouTubeClient(FakeService(videos=videos))
     cfg = Config(category_id="17", notify_subscribers=notify, made_for_kids=kids)
-    progress: list[str] = []
+    progress: list[tuple[int, int]] = []
 
-    assert client.upload(video, "Flight #25", "Music", privacy, cfg, progress.append) == "video123"
+    assert client.upload(video, "Flight #25", "Music", privacy, cfg,
+                         lambda done, total: progress.append((done, total))) == "video123"
     assert request.calls == 2
-    assert progress == ["YouTube upload: 50%", "YouTube upload: 100%"]
+    assert progress == [(0, size), (2, size), (size, size)]
     (upload,) = videos.calls
     media = upload.pop("media_body")
     assert upload == {
@@ -134,6 +138,25 @@ def test_upload_sends_metadata_and_resumable_media(video: Path, privacy: str, no
     assert media.resumable()
     assert media.stream().name == str(video)
     assert media.stream().closed
+
+
+def test_upload_callback_stops_chunks_and_closes_media(video: Path) -> None:
+    request = FakeRequest((MediaUploadProgress(1, video.stat().st_size), None), (None, {"id": "video123"}))
+    videos = FakeResource(request)
+    sleep = Mock()
+    client = YouTubeClient(FakeService(videos=videos), sleep=sleep)
+    cancelled = OSError("Cancelled by callback")
+
+    def progress(done, total):
+        if done:
+            raise cancelled
+
+    with pytest.raises(OSError) as exc:
+        client.upload(video, "Flight", "", "private", Config(), progress)
+    assert exc.value is cancelled
+    assert request.calls == 1
+    assert videos.calls[0]["media_body"].stream().closed
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -326,6 +349,46 @@ def mock_saved_credentials(cfg: Config, monkeypatch: pytest.MonkeyPatch, *, expi
     loader = Mock(return_value=creds)
     monkeypatch.setattr(youtube.Credentials, "from_authorized_user_file", loader)
     return creds, loader
+
+
+@pytest.mark.parametrize(("token", "has_secret", "result"), [
+    ("ready", False, "ready"),
+    ("refresh", False, "ready"),
+    ("revoked", True, "authorization needed"),
+    ("invalid", True, "authorization needed"),
+    ("absent", True, "authorization needed"),
+    ("absent", False, "client secret missing"),
+])
+def test_authorization_checks_without_opening_a_browser(
+    credentials_config, monkeypatch, mock_flow, capsys, token, has_secret, result,
+) -> None:
+    cfg = credentials_config
+    if not has_secret:
+        cfg.client_secret_file.unlink()
+    if token == "invalid":
+        cfg.token_file.write_text("{", encoding="utf-8")
+    if token in {"ready", "refresh", "revoked"}:
+        creds, _ = mock_saved_credentials(cfg, monkeypatch, expired=token != "ready")
+        creds.to_json.return_value = '{"token": "refreshed"}'
+        if token == "revoked":
+            creds.refresh.side_effect = RefreshError("invalid_grant")
+    assert authorization(cfg) == result
+    if token == "refresh":
+        creds.refresh.assert_called_once()
+        assert cfg.token_file.read_text(encoding="utf-8") == creds.to_json.return_value
+    mock_flow.assert_not_called()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("error", [
+    TransportError("offline"), OSError("CA bundle missing"), RefreshError("backend unavailable", retryable=True),
+])
+def test_authorization_reports_network_failure(credentials_config, monkeypatch, mock_flow, error) -> None:
+    creds, _ = mock_saved_credentials(credentials_config, monkeypatch, expired=True)
+    creds.refresh.side_effect = error
+    with pytest.raises(FpvError, match="Cannot reach the YouTube authorization service"):
+        authorization(credentials_config)
+    mock_flow.assert_not_called()
 
 
 def test_auth_reuses_valid_token(
