@@ -79,12 +79,10 @@ class FakeYouTubeClient(YouTubeClient):
         return [(item["playlistId"], item["resourceId"]["videoId"], item["position"]) for item in snippets]
 
 
-@pytest.fixture
-def cfg(tmp_path: Path, sample_tracks: tuple[Path, list[Track]]) -> Config:
-    tracks_dir, tracks = sample_tracks
+def _pipeline_config(tmp_path: Path, tracks_dir: Path | None = None) -> Config:
     cfg = Config(
         videos_dir=tmp_path / "videos",
-        tracks_dir=tracks_dir,
+        tracks_dir=tmp_path / "tracks" if tracks_dir is None else tracks_dir,
         tracks_file=tmp_path / "tracks.yaml",
         output_dir=tmp_path / "output",
         done_dir=tmp_path / "done",
@@ -92,6 +90,13 @@ def cfg(tmp_path: Path, sample_tracks: tuple[Path, list[Track]]) -> Config:
         playlist_id="PL-fpv",
     )
     cfg.videos_dir.mkdir()
+    return cfg
+
+
+@pytest.fixture
+def cfg(tmp_path: Path, sample_tracks: tuple[Path, list[Track]]) -> Config:
+    tracks_dir, tracks = sample_tracks
+    cfg = _pipeline_config(tmp_path, tracks_dir)
     cfg.tracks_file.write_text(yaml.safe_dump({"tracks": [asdict(track) for track in tracks]}), encoding="utf-8")
     return cfg
 
@@ -134,8 +139,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
         assert not cfg.output_dir.exists()
         return client
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=connect,
-                        rng=random.Random(0), out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=connect, rng=random.Random(0), out=messages.append) == 0
 
     stems = [Path(name).stem for name in names]
     assert client.uploads == [(stem, f"Air75II - Flight #{i}", "public") for i, stem in enumerate(stems, 25)]
@@ -164,8 +168,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
 
     second_client = FakeYouTubeClient()
     messages.clear()
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None,
-                        client_factory=lambda _: second_client, out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: second_client, out=messages.append) == 0
     assert second_client.uploads == second_client.playlist_calls == second_client.playlist_title_calls == []
     assert any("No videos to process" in message for message in messages)
 
@@ -176,7 +179,7 @@ def test_failed_upload_keeps_index_for_retry(cfg: Config, add_videos: Callable[.
     client.fail_upload_at = 2
 
     with pytest.raises(FpvError, match="Simulated upload failure"):
-        pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client)
+        pipeline.run(cfg, client_factory=lambda _: client)
 
     state = load_state(cfg.state_file)
     assert client.uploads == [("PICT2", "Air75II - Flight #25", "public"),
@@ -188,7 +191,7 @@ def test_failed_upload_keeps_index_for_retry(cfg: Config, add_videos: Callable[.
     assert client.playlist_calls == [("PL-fpv", "video-PICT2", 0)]
 
     retry = FakeYouTubeClient()
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: retry) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: retry) == 0
     assert retry.uploads == [("PICT3", "Air75II - Flight #26", "public"),
                              ("PICT10", "Air75II - Flight #27", "public")]
     assert list(cfg.videos_dir.iterdir()) == []
@@ -204,7 +207,7 @@ def test_failed_playlist_insertion_resumes_without_upload_or_render(
     client.fail_next_playlist = True
 
     with pytest.raises(FpvError, match="Simulated playlist failure"):
-        pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client)
+        pipeline.run(cfg, client_factory=lambda _: client)
 
     state = load_state(cfg.state_file)
     assert cfg.state_file.exists()
@@ -217,7 +220,7 @@ def test_failed_playlist_insertion_resumes_without_upload_or_render(
 
     monkeypatch.setattr(pipeline, "render_video", lambda *args: pytest.fail("Rendering started when processing resumed"))
     monkeypatch.setattr(thumbnail, "write", lambda *args, **kwargs: pytest.fail("Thumbnail was already set"))
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
 
     assert client.uploads == [("PICT2", "Air75II - Flight #25", "public")]
     assert client.playlist_calls == [("PL-fpv", "video-PICT2", 0)] * 2
@@ -250,7 +253,7 @@ def test_legacy_record_already_in_playlist_resumes_with_thumbnail_only(
     write_thumbnail = Mock(wraps=thumbnail.write)
     monkeypatch.setattr(thumbnail, "write", write_thumbnail)
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
 
     assert client.events == [("thumbnail", record.youtube_id)]
     assert write_thumbnail.call_args.args[3] == record.index
@@ -261,7 +264,7 @@ def test_legacy_record_already_in_playlist_resumes_with_thumbnail_only(
     assert list(cfg.output_dir.iterdir()) == []
 
 
-def test_dry_run_renders_and_advances_index_and_cursor_only_in_memory(
+def test_render_advances_provisional_index_and_cursor_without_saving_state(
     cfg: Config, add_videos: Callable[..., None], sample_tracks: tuple[Path, list[Track]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     add_videos("PICT2.AVI", "PICT10.AVI", "PICT3.avi")
@@ -273,16 +276,15 @@ def test_dry_run_renders_and_advances_index_and_cursor_only_in_memory(
     cfg.tracks_file.write_text(yaml.safe_dump({"tracks": [asdict(track) for track in [orphan, *tracks]]}), encoding="utf-8")
     messages: list[str] = []
     monkeypatch.setattr(thumbnail, "video_duration", lambda *args: pytest.fail("Thumbnail probed a known duration"))
+    monkeypatch.setattr(pipeline.youtube, "connect", lambda _: pytest.fail("Attempted to connect to YouTube"))
 
-    assert pipeline.run(cfg, dry_run=True, unlisted=False, state_path=None,
-                        client_factory=lambda _: pytest.fail("Attempted to connect to YouTube"),
-                        out=messages.append) == 0
+    assert pipeline.render(cfg, out=messages.append) == 0
 
     assert not cfg.state_file.exists()
     assert not cfg.done_dir.exists()
     assert {path.name for path in cfg.videos_dir.iterdir()} == {"PICT2.AVI", "PICT3.avi", "PICT10.AVI"}
     assert {path.name for path in cfg.output_dir.iterdir()} == {
-        f"{stem}.{extension}" for stem in ("PICT2", "PICT3", "PICT10") for extension in ("mov", "jpg")
+        f"{stem}.{extension}" for stem in ("PICT2", "PICT3", "PICT10") for extension in ("mov", "jpg", "json")
     }
     assert messages[0] == "Warning: Skipped orphaned tracks.yaml entry: Absent.mp3"
     assert messages.count("Render only: flight numbers are provisional and use only local state and start_index.") == 1
@@ -309,7 +311,7 @@ def test_unlisted_and_relative_state_override(
     monkeypatch.chdir(cwd)
     client = FakeYouTubeClient()
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=True, state_path=Path("other.json"),
+    assert pipeline.run(cfg, unlisted=True, state_path=Path("other.json"),
                         client_factory=lambda _: client) == 0
 
     assert client.uploads == [("PICT2", "Air75II - Flight #40", "unlisted")]
@@ -332,7 +334,7 @@ def test_number_uses_highest_playlist_title_after_render(
 
     monkeypatch.setattr(pipeline, "render_video", render_with_playlist_update)
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
 
     assert client.uploads == [("PICT2", "Air75II - Flight #31", "public")]
 
@@ -357,7 +359,7 @@ def test_number_uses_playlist_pending_record_and_start_index(
     save_state(cfg.state_file, State(audio_cursor=0, videos={"a" * 64: pending}))
     client = FakeYouTubeClient([f"Air75II - Flight #{playlist_index}"])
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
 
     assert client.uploads == [("PICT2", f"Air75II - Flight #{expected}", "public")]
 
@@ -370,15 +372,15 @@ def test_loop_cursor_persists_between_runs(
     client = FakeYouTubeClient()
     add_videos("PICT2.AVI")
 
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
     first = load_state(cfg.state_file)
-    assert first.audio_cursor == 1
+    assert first.audio_cursor == 4
     assert next(iter(first.videos.values())).tracks == [track.file for track in [*tracks, tracks[0]]]
 
     add_videos("PICT3.avi")
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
     second = load_state(cfg.state_file)
-    assert second.audio_cursor == 2
+    assert second.audio_cursor == 8
     record = second.videos[file_sha256(cfg.done_dir / "PICT3.avi")]
     assert record.tracks == [tracks[i].file for i in (1, 2, 0, 1)]
 
@@ -388,8 +390,7 @@ def test_missing_playlist_stops_before_connection_and_render(cfg: Config, add_vi
     cfg.playlist_id = None
 
     with pytest.raises(FpvError, match=r"fpv-uploader playlists.*playlist_id in config\.yaml"):
-        pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None,
-                     client_factory=lambda _: pytest.fail("Attempted to connect to YouTube"))
+        pipeline.run(cfg, client_factory=lambda _: pytest.fail("Attempted to connect to YouTube"))
 
     assert not cfg.output_dir.exists()
     assert not cfg.state_file.exists()
@@ -400,7 +401,7 @@ def test_already_done_source_is_only_moved_and_collisions_are_preserved(
 ) -> None:
     add_videos("PICT2.AVI")
     client = FakeYouTubeClient()
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
     done_file = cfg.done_dir / "PICT2.AVI"
     source = cfg.videos_dir / done_file.name
     shutil.copyfile(done_file, source)
@@ -409,15 +410,13 @@ def test_already_done_source_is_only_moved_and_collisions_are_preserved(
     saved = cfg.state_file.read_bytes()
     monkeypatch.setattr(pipeline, "render_video", lambda *args: pytest.fail("Rendered a video that was already processed"))
 
-    assert pipeline.run(cfg, dry_run=True, unlisted=False, state_path=None,
-                        client_factory=lambda _: pytest.fail("Attempted to connect to YouTube")) == 0
+    assert pipeline.render(cfg) == 0
     assert source.is_file()
     assert cfg.state_file.read_bytes() == saved
 
     retry = FakeYouTubeClient()
     messages: list[str] = []
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None,
-                        client_factory=lambda _: retry, out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: retry, out=messages.append) == 0
     assert not source.exists()
     assert file_sha256(cfg.done_dir / "PICT2 (2).AVI") == file_sha256(done_file)
     assert collision.read_bytes() == b"collision"
@@ -454,8 +453,7 @@ def test_flight_folders_are_processed_and_archived(
 
     client.upload = capture
     messages: list[str] = []
-    assert pipeline.run(cfg, dry_run=False, unlisted=False, state_path=None, client_factory=lambda _: client,
-                        rng=random.Random(0), out=messages.append) == 0
+    assert pipeline.run(cfg, client_factory=lambda _: client, rng=random.Random(0), out=messages.append) == 0
 
     assert prepared == ["flight_a/PICT1.AVI"]
     assert [stem for stem, _, _ in client.uploads] == ["flight_a_PICT1", "flight_b_PICT2"]
@@ -478,20 +476,295 @@ def test_trimmed_flight_uses_output_duration_for_soundtrack_and_thumbnail(
     flight.mkdir()
     (cfg.videos_dir / "PICT1.AVI").rename(flight / "PICT1.AVI")
     (flight / "blackbox.bbl").touch()
-    timeline = Timeline(((FPS, 12 * FPS),), 40 * FPS, FPS)
+    timeline = Timeline(((FPS, 6 * FPS), (8 * FPS, 14 * FPS)), 40 * FPS, FPS)
     overlay = SimpleNamespace(timeline=timeline)
     monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args: (overlay, ""))
-    render = Mock(return_value=cfg.output_dir / "flight_PICT1.mov")
+    cfg.output_dir.mkdir()
+    rendered = cfg.output_dir / "flight_PICT1.mov"
+    rendered.write_bytes(b"verified render")
+    render = Mock(return_value=rendered)
     write = Mock()
     monkeypatch.setattr(pipeline, "render_video", render)
     monkeypatch.setattr(thumbnail, "write", write)
 
-    assert pipeline.run(cfg, dry_run=True, unlisted=False, state_path=None) == 0
+    assert pipeline.render(cfg) == 0
 
     assert len(render.call_args.args[3]) == 1
     assert render.call_args.kwargs["overlay"] is overlay
     assert write.call_args.kwargs["duration"] == timeline.duration
     assert write.call_args.kwargs["to_source"] == timeline.to_source
+
+    client = FakeYouTubeClient()
+    client.set_thumbnail = Mock()
+    assert pipeline.publish(cfg, client_factory=lambda _: client) == 0
+
+    render.assert_called_once()
+    assert write.call_count == 2
+    assert write.call_args.kwargs["duration"] == timeline.duration
+    to_source = write.call_args.kwargs["to_source"]
+    for seconds in (0, 0.1, 4.99, 5, 5.01, timeline.duration):
+        assert to_source(seconds) == timeline.to_source(seconds)
+
+
+@pytest.fixture
+def mock_media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Config, Mock, Mock]:
+    cfg = _pipeline_config(tmp_path)
+    tracks = [Track(f"{name}.mp3", name, "Test", 60, "youtube-audio-library") for name in "ABC"]
+    monkeypatch.setattr(pipeline, "_render_tracks", lambda *_: tracks)
+    monkeypatch.setattr(pipeline, "resolve_binaries", lambda _: (Path("ffmpeg"), Path("ffprobe")))
+    monkeypatch.setattr(pipeline, "video_duration", lambda *_: 40)
+
+    def render_video(_ffmpeg, _ffprobe, source, selected, config, *, name, **kwargs):
+        config.output_dir.mkdir(exist_ok=True)
+        path = pipeline.render_path(config, name)
+        path.write_bytes(b"verified render")
+        return path
+
+    def write_thumbnail(_ffmpeg, _ffprobe, _source, _index, _cfg, path, **kwargs):
+        Image.new("RGB", (1280, 720)).save(path)
+
+    render = Mock(side_effect=render_video)
+    write = Mock(side_effect=write_thumbnail)
+    monkeypatch.setattr(pipeline, "render_video", render)
+    monkeypatch.setattr(thumbnail, "write", write)
+    return cfg, render, write
+
+
+@pytest.mark.parametrize("command", ["publish", "run"])
+def test_publishes_reusable_render_with_current_templates_and_final_number(
+    mock_media: tuple[Config, Mock, Mock], monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
+    cfg, render, write = mock_media
+    source = cfg.videos_dir / "PICT1.AVI"
+    source.write_bytes(b"source")
+    cfg.audio_mode = "loop"
+    assert pipeline.render(cfg) == 0
+    render.assert_called_once()
+    assert write.call_args.args[3] == 25
+    sidecar = json.loads((cfg.output_dir / "PICT1.json").read_text(encoding="utf-8"))
+    assert sidecar.keys() == {
+        "version", "source_sha256", "tracks", "audio_cursor", "chapters", "output_duration", "timeline",
+        "size", "settings",
+    }
+    assert sidecar["source_sha256"] == file_sha256(source)
+    assert sidecar["tracks"] == [{"file": "A.mp3", "title": "A", "artist": "Test"}]
+    assert sidecar["audio_cursor"] == 1
+    assert sidecar["size"] == (cfg.output_dir / "PICT1.mov").stat().st_size
+    assert sidecar["timeline"] is None
+
+    cfg.title_template = "New flight {n}"
+    cfg.description_template = "New description for {n}\n{tracklist}"
+    monkeypatch.setattr(pipeline, "_render_tracks", lambda *_: pytest.fail("Read tracks while reusing a render"))
+    client = FakeYouTubeClient(["New flight 40"])
+    client.upload = Mock(wraps=client.upload)
+    messages = []
+    waiting = cfg.videos_dir / "PICT2.AVI"
+    if command == "publish":
+        waiting.touch()
+    assert getattr(pipeline, command)(cfg, client_factory=lambda _: client, out=messages.append) == 0
+
+    render.assert_called_once()
+    assert write.call_count == 2
+    assert write.call_args.args[2:4] == (source, 41)
+    assert client.upload.call_args.args[1:3] == ("New flight 41", "New description for 41\n- A — Test")
+    assert load_state(cfg.state_file).audio_cursor == sidecar["audio_cursor"]
+    assert (cfg.done_dir / source.name).is_file()
+    assert list(cfg.output_dir.iterdir()) == []
+    if command == "publish":
+        assert waiting.is_file()
+        assert "[2/2] PICT2.AVI → not rendered" in messages
+
+
+def test_publish_without_render_reports_how_to_prepare_one(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, _ = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    messages = []
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with no render"), out=messages.append) == 0
+    assert messages == [
+        "[1/1] PICT1.AVI → not rendered",
+        "Nothing is ready to publish. Run `fpv-uploader render` first.",
+    ]
+    render.assert_not_called()
+    assert not cfg.state_file.exists()
+    assert not cfg.output_dir.exists()
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("overlay_style", "current"), ("trim_idle", False), ("audio_mode", "loop"),
+    ("crossfade_seconds", 1.5), ("fade_out_seconds", 0), ("audio_bitrate", "256k"), ("aspect", "16:9"),
+])
+def test_changed_render_settings_require_a_new_render(
+    mock_media: tuple[Config, Mock, Mock], setting: str, value: str | float | bool,
+) -> None:
+    cfg, render, _ = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    assert pipeline.render(cfg) == 0
+    setattr(cfg, setting, value)
+    messages = []
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with stale render"), out=messages.append) == 0
+    assert messages[0] == "[1/1] PICT1.AVI → rendered with other settings, render it again"
+    render.assert_called_once()
+
+    client = FakeYouTubeClient()
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
+    assert render.call_count == 2
+    assert len(client.uploads) == 1
+
+
+@pytest.mark.parametrize("damage", ["json", "version", "source", "tracks", "missing", "replacement", "truncation"])
+def test_publish_skips_unusable_render(mock_media: tuple[Config, Mock, Mock], damage: str) -> None:
+    cfg, render, _ = mock_media
+    source = cfg.videos_dir / "PICT1.AVI"
+    source.touch()
+    assert pipeline.render(cfg) == 0
+    mov = cfg.output_dir / "PICT1.mov"
+    sidecar = mov.with_suffix(".json")
+    if damage == "json":
+        sidecar.write_text("{", encoding="utf-8")
+    elif damage == "version":
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        sidecar.write_text(json.dumps({**data, "version": data["version"] + 1}), encoding="utf-8")
+    elif damage == "source":
+        source.write_bytes(b"another source")
+    elif damage == "tracks":
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        sidecar.write_text(json.dumps({**data, "tracks": [{"title": "missing fields"}]}), encoding="utf-8")
+    elif damage == "missing":
+        mov.unlink()
+    elif damage == "replacement":
+        replacement = mov.with_suffix(".new")
+        replacement.write_bytes(b"unrelated file of a different size")
+        replacement.replace(mov)
+    else:
+        with mov.open("r+b") as output:
+            output.truncate(1)
+
+    messages = []
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with damaged render"), out=messages.append) == 0
+    assert messages[0] == "[1/1] PICT1.AVI → not rendered"
+    render.assert_called_once()
+
+
+def test_interrupted_render_removes_previous_sidecar(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, _ = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    assert pipeline.render(cfg) == 0
+    sidecar = cfg.output_dir / "PICT1.json"
+    assert sidecar.is_file()
+
+    def interrupt(*args, **kwargs):
+        assert not sidecar.exists()
+        (cfg.output_dir / "PICT1.mov").write_bytes(b"new broken mov")
+        raise FpvError("Interrupted render")
+
+    render.side_effect = interrupt
+    with pytest.raises(FpvError, match="Interrupted render"):
+        pipeline.render(cfg, force=True)
+    assert not sidecar.exists()
+    assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with interrupted render")) == 0
+
+
+def test_render_skips_reusable_render_unless_forced(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, _ = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    assert pipeline.render(cfg, rng=random.Random(1)) == 0
+    first = render.call_args.args[3]
+    messages = []
+    assert pipeline.render(cfg, out=messages.append) == 0
+    render.assert_called_once()
+    assert "[1/1] PICT1.AVI → already rendered" in messages
+
+    assert pipeline.render(cfg, force=True, rng=random.Random(5)) == 0
+    assert render.call_count == 2
+    assert render.call_args.args[3] != first
+
+
+def test_publish_retries_failed_upload_with_the_same_render(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, _ = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    cfg.audio_mode = "loop"
+    assert pipeline.render(cfg) == 0
+    client = FakeYouTubeClient()
+    client.fail_upload_at = 1
+    with pytest.raises(FpvError, match="Simulated upload failure"):
+        pipeline.publish(cfg, unlisted=True, client_factory=lambda _: client)
+    assert not cfg.state_file.exists()
+    assert (cfg.output_dir / "PICT1.json").is_file()
+
+    assert pipeline.publish(cfg, unlisted=True, client_factory=lambda _: client) == 0
+    assert client.uploads == [("PICT1", "Air75II - Flight #25", "unlisted")] * 2
+    render.assert_called_once()
+    assert load_state(cfg.state_file).audio_cursor == 1
+
+
+@pytest.mark.parametrize("pending", ["thumbnail", "playlist"])
+def test_publish_resumes_pending_steps_even_without_mov(mock_media: tuple[Config, Mock, Mock], pending: str) -> None:
+    cfg, render, write = mock_media
+    (cfg.videos_dir / "PICT1.AVI").touch()
+    assert pipeline.render(cfg) == 0
+    client = FakeYouTubeClient()
+    set_thumbnail = client.set_thumbnail
+    if pending == "thumbnail":
+        client.set_thumbnail = Mock(side_effect=FpvError("Simulated thumbnail failure"))
+    else:
+        client.fail_next_playlist = True
+    with pytest.raises(FpvError, match=f"Simulated {pending} failure"):
+        pipeline.publish(cfg, client_factory=lambda _: client)
+    record, = load_state(cfg.state_file).videos.values()
+    assert record.thumbnail_set is (pending == "playlist")
+    assert record.playlist_item_id is None
+    (cfg.output_dir / "PICT1.mov").unlink()
+    cfg.start_index = 80
+    cfg.trim_idle = False
+    client.set_thumbnail = set_thumbnail
+
+    assert pipeline.publish(cfg, client_factory=lambda _: client) == 0
+    render.assert_called_once()
+    assert len(client.uploads) == 1
+    assert write.call_count == (3 if pending == "thumbnail" else 2)
+    assert write.call_args.args[3] == 25
+    assert write.call_args.kwargs["duration"] == 40
+    record, = load_state(cfg.state_file).videos.values()
+    assert record.thumbnail_set
+    assert record.playlist_item_id
+    assert list(cfg.output_dir.iterdir()) == []
+
+
+def test_render_uses_furthest_pending_loop_cursor_across_wraps(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, write = mock_media
+    cfg.audio_mode = "loop"
+    for name in ("PICT1", "PICT3", "PICT4", "PICT2", "PICT5"):
+        (cfg.videos_dir / f"{name}.AVI").write_bytes(name.encode())
+        assert pipeline.render(cfg) == 0
+    assert [call.args[3][0].title for call in render.call_args_list] == ["A", "B", "C", "A", "B"]
+    assert [call.args[3] for call in write.call_args_list] == [25, 26, 27, 26, 29]
+    assert not cfg.state_file.exists()
+
+
+def test_run_uses_loop_cursor_from_a_later_pending_render(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, render, _ = mock_media
+    cfg.audio_mode = "loop"
+    (cfg.videos_dir / "PICT2.AVI").write_bytes(b"second")
+    assert pipeline.render(cfg) == 0
+    (cfg.videos_dir / "PICT1.AVI").write_bytes(b"first")
+
+    client = FakeYouTubeClient()
+    assert pipeline.run(cfg, client_factory=lambda _: client) == 0
+    assert [call.args[3][0].file for call in render.call_args_list] == ["A.mp3", "B.mp3"]
+    assert [upload[0] for upload in client.uploads] == ["PICT1", "PICT2"]
+    assert load_state(cfg.state_file).audio_cursor == 2
+
+
+def test_publishing_out_of_render_order_never_rewinds_the_loop_cursor(mock_media: tuple[Config, Mock, Mock]) -> None:
+    cfg, _, _ = mock_media
+    cfg.audio_mode = "loop"
+    for name in ("PICT2", "PICT1"):
+        (cfg.videos_dir / f"{name}.AVI").write_bytes(name.encode())
+        assert pipeline.render(cfg) == 0
+    client = FakeYouTubeClient()
+    assert pipeline.publish(cfg, client_factory=lambda _: client) == 0
+    assert [upload[0] for upload in client.uploads] == ["PICT1", "PICT2"]
+    assert load_state(cfg.state_file).audio_cursor == 2
 
 
 def test_finish_video_removes_folder_left_with_only_finder_metadata(tmp_path: Path) -> None:

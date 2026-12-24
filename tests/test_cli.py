@@ -11,7 +11,7 @@ from fpv_uploader.config import Config
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,render,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
+    assert "{run,render,publish,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("option", ["--unknown", "--dry-run"])
@@ -26,10 +26,9 @@ def test_run_accepts_options_and_custom_config(
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None, progress) -> int:
+    def run(cfg: Config, *, unlisted: bool, state_path: Path | None, progress) -> int:
         assert callable(progress)
         assert cfg.state_file == tmp_path / "state.json"
-        assert dry_run is False
         assert unlisted is True
         assert state_path == Path("other.json")
         return 0
@@ -39,35 +38,51 @@ def test_run_accepts_options_and_custom_config(
     assert main(["run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
 
 
-def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("force", [False, True])
+def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool) -> None:
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def run(cfg: Config, *, dry_run: bool, unlisted: bool, state_path: Path | None, progress) -> int:
+    def render(cfg: Config, *, state_path: Path | None, progress, **kwargs) -> int:
         assert callable(progress)
         assert cfg.state_file == tmp_path / "state.json"
-        assert dry_run is True
-        assert unlisted is False
+        assert kwargs["force"] is force
         assert state_path == Path("x.json")
         assert cfg.trim_idle is True
         return 0
 
-    monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
+    monkeypatch.setattr("fpv_uploader.cli.pipeline.render", render)
 
-    assert main(["render", "--state", "x.json", "--config", str(path)]) == 0
+    args = ["render", "--state", "x.json", "--config", str(path)]
+    if force:
+        args.append("--force")
+    assert main(args) == 0
 
 
-@pytest.mark.parametrize("command", ["run", "render"])
+def test_publish_accepts_options_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "custom.yaml"
+    path.write_text("start_index: 42\n", encoding="utf-8")
+
+    def publish(cfg: Config, *, unlisted: bool, state_path: Path | None) -> int:
+        assert cfg.start_index == 42
+        assert unlisted is True
+        assert state_path == Path("other.json")
+        return 0
+
+    monkeypatch.setattr("fpv_uploader.cli.pipeline.publish", publish)
+    assert main(["publish", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
+
+
+@pytest.mark.parametrize("command", ["run", "render", "publish"])
 def test_no_trim_overrides_config(command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "custom.yaml"
     path.write_text("trim_idle: true\n", encoding="utf-8")
 
-    def run(cfg: Config, **kwargs) -> int:
+    def invoke(cfg: Config, **kwargs) -> int:
         assert cfg.trim_idle is False
-        assert kwargs["dry_run"] is (command == "render")
         return 0
 
-    monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
+    monkeypatch.setattr(f"fpv_uploader.cli.pipeline.{command}", invoke)
     assert main([command, "--no-trim", "--config", str(path)]) == 0
 
 

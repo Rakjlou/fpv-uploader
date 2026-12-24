@@ -221,6 +221,10 @@ def _run_with_frames(command: list[str], frames: FrameSource, progress: Callable
         raise subprocess.CalledProcessError(code, command, stderr=stderr)
 
 
+def render_path(cfg: Config, name: str) -> Path:
+    return cfg.output_dir / f"{name}.mov"
+
+
 def render_video(
     ffmpeg: Path,
     ffprobe: Path,
@@ -257,7 +261,7 @@ def render_video(
     if overlay is not None and overlay.timeline is not None:
         duration = overlay.timeline.duration
 
-    output = cfg.output_dir / f"{name or source.stem}.mov"
+    output = render_path(cfg, name or source.stem)
     output_part = output.with_suffix(".mov.part")
     track_paths = [track.path(cfg) for track in tracks]
     try:

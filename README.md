@@ -144,9 +144,12 @@ YouTube can require a [verified channel](https://www.youtube.com/verify) for cus
 
 ## Resume after an interruption
 
+After a render passes its checks, the tool saves a JSON file next to the MOV in `output/`. Keep both files to reuse the render. `publish` uploads ready renders. `run` reuses ready renders and renders the other sources. If the source or render settings change, run `render` again or use `run`.
+
+The tool makes a new thumbnail from the source with the final flight number before each upload.
 The state file (`state.json`) records each source by its SHA-256 hash.
-If a publish task stops after the upload, start it again. The tool finishes any pending thumbnail upload, playlist addition, or move to `done/`.
-If the task stops while YouTube receives the file, the next task can upload a duplicate.
+If an upload fails before the tool saves it in the state file, use `publish` or `run` to retry with the same render. If YouTube received the file before the interruption, the retry can upload a duplicate.
+After the tool saves the upload, `publish` and `run` finish any pending thumbnail upload, playlist addition, or move to `done/`. The tool then deletes the MOV, JPEG, and JSON files from `output/`.
 
 ## Configuration
 
@@ -182,13 +185,14 @@ In **Testing** status, the authorization expires after 7 days. The tool then ope
 
 Each menu item runs a command. You can run the same commands in a terminal with `uv run fpv-uploader <command>`.
 
-| Command | Menu item |
+| Command | Menu item or action |
 | --- | --- |
 | `import --keep` | Import, keep originals |
 | `import` | Import and erase |
-| `render` | Render only (no upload) |
-| `run --unlisted` | Publish unlisted |
-| `run` | Publish public |
+| `render` | Render missing videos without uploading. |
+| `publish` | Publish finished renders (command line only). |
+| `run --unlisted` | Publish unlisted. Render as needed. |
+| `run` | Publish public. Render as needed. |
 | `tracks sync` | Sync tracks |
 | `auth` | YouTube authorization |
 | `playlists` | List playlists |
@@ -197,8 +201,10 @@ Each menu item runs a command. You can run the same commands in a terminal with 
 Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--state FILE` (on `run` and `render`) selects a different state file. Use it for tests.
-- `--no-trim` (on `run` and `render`) keeps idle phases in flight folders.
+- `--state FILE` (on `render`, `publish`, and `run`) selects a different state file. Use it for tests.
+- `--force` (on `render`) renders the sources again and selects the soundtrack again.
+- `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
+- `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
 - `--port` and `--sd` (on `import`) set the drone serial port and the SD card folder. Examples: `--port COM4 --sd F:\` on Windows, `--port /dev/cu.usbmodem1 --sd /Volumes/DVR` on macOS.
 - `--debug` shows the full error traceback.
 

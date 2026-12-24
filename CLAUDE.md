@@ -13,6 +13,8 @@ uv sync                                   # install deps (Python ≥ 3.12, uv-ma
 uv run pytest -q                          # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
 uv run pytest tests/test_pipeline.py::test_name   # single test
 uv run fpv-uploader render --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
+uv run fpv-uploader publish               # publish finished renders and resume pending steps
+uv run fpv-uploader run                   # render as needed and publish
 uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
 uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-uploader auth                  # authorize YouTube access
@@ -32,25 +34,18 @@ The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.
 
 `tui.py` is a terminal front-end that runs each CLI task as a child process. **When a change affects what the TUI shows** (labels, menus, layout, status lines, the render output), run `scripts/tui_screenshots.py` and commit the updated `docs/tui-*.svg` with the change. Update `RENDER_OUTPUT` in the script if the render messages change.
 
-**`run` (`pipeline.py`)**:
+**`render`, `publish`, and `run` (`pipeline.py`)**
 - `sources.discover` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`, never by file date).
 - A lone video is a plain source.
 - A folder holding exactly one video plus `.bbl`/`.bfl` logs is a **flight folder**, which gets the telemetry overlay.
 - A folder of videos without logs is processed as plain videos.
 - Ambiguous folders (several videos with logs, or logs without a video) abort the run before any processing.
 
-For each source, the pipeline does this:
-1. SHA-256 lookup in the state file (`state.py`).
-2. Pick tracks (`soundtrack.py`, either `random` or `loop` with a persisted cursor).
-3. Render (`render.py`).
-4. Upload (`youtube.py`).
-5. Set the custom thumbnail (`thumbnail.py` and `youtube.py`).
-6. Insert the video at playlist position 0.
-7. Move the source (or the whole flight folder) to `done/`.
+The commands share `render_source` and `publish_source`. A render writes its JSON sidecar atomically after video verification. Reuse requires a matching source SHA-256, MOV size, and render settings. `render` skips reusable renders unless `--force` is set. Before each render, `render` and `run` take the highest soundtrack cursor from local state and the listed sources' sidecars. `publish` uploads ready renders. `run` renders as needed and publishes.
 
-**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload, after setting the thumbnail, and after the playlist insert. A rerun finishes the pending steps without rendering or uploading the video again.
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload (with the audio cursor), after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV, JPEG, and sidecar are removed.
 
-**Flight numbering is shared across computers.** Right before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from every title in the target playlist, from the local records, and from numbers assigned earlier in the run, plus 1. `start_index` is only the floor. `render` (internally `pipeline.run(dry_run=True)`) never calls YouTube, so its numbers are provisional.
+**Flight numbering is shared across computers.** Before each upload, `pipeline._next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from the target playlist and local records, plus 1, with `start_index` as the floor. Publishing builds the title and description from the current templates and generates a new thumbnail with the final number and saved trim timeline. `render` uses provisional numbers from local state and `start_index`.
 
 **Two render paths in `render.py`**:
 - Plain videos: ffmpeg copies the video stream (MJPEG) into a MOV with a new AAC soundtrack built by a crossfade/fade-out filtergraph.

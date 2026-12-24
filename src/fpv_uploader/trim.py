@@ -5,11 +5,14 @@ around each run to show takeoff and landing or crash. Keep footage after an
 incomplete log until another arming gives us evidence again.
 """
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .flightdata import Flight, true_runs
-from .sync import ClockModel
+
+if TYPE_CHECKING:
+    from .sync import ClockModel
 
 MIN_THROTTLE = 0.15       # Stick fraction (0..1) above low throttle on the ground.
 MIN_RPM = 8000            # Mean RPM of the four motors, above idle even if throttle is raised.
@@ -83,7 +86,7 @@ def _join(ranges: list[tuple[int, int]], min_gap: float) -> list[tuple[int, int]
     return joined
 
 
-def build_timeline(flights: list[Flight], clock: ClockModel, n_source: int, fps: int) -> Timeline | None:
+def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fps: int) -> Timeline | None:
     """Return the footage to keep, or None if no flying run qualified."""
     fc = np.asarray(clock.to_fc(np.arange(n_source) / fps))
     flying = np.zeros(n_source, dtype=bool)

@@ -62,22 +62,22 @@ def test_loop_keeps_cursor_across_three_calls(tracks: list[Track]) -> None:
 
     second, cursor = pick_loop(tracks, 29, 5, cursor)
     assert second == [tracks[2], tracks[0]]
-    assert cursor == 1
+    assert cursor == 4
 
     third, cursor = pick_loop(tracks, 38, 5, cursor)
     assert third == [tracks[1], tracks[2], tracks[0], tracks[1]]
-    assert cursor == 2
+    assert cursor == 8
 
 
 def test_loop_wraps_large_cursor(tracks: list[Track]) -> None:
-    assert pick_loop(tracks, 11, 5, 7) == ([tracks[1]], 2)
+    assert pick_loop(tracks, 11, 5, 7) == ([tracks[1]], 8)
 
 
 def test_pick_dispatches_and_keeps_cursor_in_random_mode(tracks: list[Track]) -> None:
     expected = pick_random(tracks, 21, 5, random.Random(1))
 
     assert pick("random", tracks, 21, 5, random.Random(1), cursor=7) == (expected, 7)
-    assert pick("loop", tracks, 21, 5, random.Random(1), cursor=7) == ([tracks[1], tracks[2]], 0)
+    assert pick("loop", tracks, 21, 5, random.Random(1), cursor=7) == ([tracks[1], tracks[2]], 9)
 
 
 @pytest.mark.parametrize("mode", ["random", "loop"])

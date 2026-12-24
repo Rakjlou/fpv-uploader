@@ -21,6 +21,12 @@ class VideoRecord:
     uploaded_at: str
     thumbnail_set: bool = False
 
+    @property
+    def pending(self) -> str | None:
+        if not self.thumbnail_set:
+            return "thumbnail"
+        return None if self.playlist_item_id else "playlist addition"
+
 
 @dataclass
 class State:
@@ -76,6 +82,11 @@ def load_state(path: Path) -> State:
 
 
 def save_state(path: Path, state: State) -> None:
+    write_json_atomic(path, asdict(state))
+
+
+def write_json_atomic(path: Path, data: dict[str, object]) -> None:
+    """Write JSON in the same directory and replace the destination in one step."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
@@ -83,7 +94,7 @@ def save_state(path: Path, state: State) -> None:
             mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
         ) as output:
             temp_path = Path(output.name)
-            json.dump(asdict(state), output, indent=2, ensure_ascii=False)
+            json.dump(data, output, indent=2, ensure_ascii=False)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())

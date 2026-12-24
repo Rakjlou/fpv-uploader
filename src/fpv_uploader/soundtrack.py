@@ -33,11 +33,11 @@ def pick_loop(
     if not tracks:
         raise FpvError("No usable tracks.")
 
-    cursor %= len(tracks)
+    # Keep a running position so pending renders can compare cursors across wraps.
     selected: list[Track] = []
     while useful_duration(selected, crossfade) < duration + 1:
-        selected.append(tracks[cursor])
-        cursor = (cursor + 1) % len(tracks)
+        selected.append(tracks[cursor % len(tracks)])
+        cursor += 1
     return selected, cursor
 
 

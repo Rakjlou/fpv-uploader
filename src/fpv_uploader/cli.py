@@ -36,10 +36,12 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Process FPV videos.")
-    run.add_argument("--unlisted", action="store_true")
-
     render = commands.add_parser("render", help="Render the videos to the output folder without uploading.")
-    for command in (run, render):
+    render.add_argument("--force", action="store_true", help="Render the videos again.")
+    publish = commands.add_parser("publish", help="Upload finished renders and resume pending steps.")
+    for command in (run, publish):
+        command.add_argument("--unlisted", action="store_true")
+    for command in (run, render, publish):
         command.add_argument("--state", type=Path, metavar="FILE")
         command.add_argument("--no-trim", action="store_true", help="Keep idle phases in flight folders.")
 
@@ -55,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     tui = commands.add_parser("tui", help="Open the interactive menu.")
-    for command in (run, render, importer, sync, auth, playlists, tui):
+    for command in (run, render, publish, importer, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -71,11 +73,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
-        if args.command in ("run", "render"):
+        if args.command in ("run", "render", "publish"):
             if args.no_trim:
                 cfg.trim_idle = False
-            return pipeline.run(cfg, dry_run=args.command == "render", unlisted=getattr(args, "unlisted", False),
-                                state_path=args.state, progress=progress)
+            if args.command == "render":
+                return pipeline.render(cfg, force=args.force, state_path=args.state, progress=progress)
+            if args.command == "publish":
+                return pipeline.publish(cfg, unlisted=args.unlisted, state_path=args.state)
+            return pipeline.run(cfg, unlisted=args.unlisted, state_path=args.state, progress=progress)
         if args.command == "import":
             from .importer import run_import
 

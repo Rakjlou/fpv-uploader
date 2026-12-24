@@ -1,4 +1,4 @@
-"""Render flights and save each YouTube step before moving the original media."""
+"""Render flights for reuse and save each YouTube step before moving the original media."""
 
 import random
 import shutil
@@ -11,13 +11,18 @@ from .config import Config, parse_title_number, render_chapter_title, render_des
 from .console import ProgressFn, format_clock
 from .errors import FpvError
 from .media import is_hidden, resolve_binaries, video_duration
-from .render import render_video
+from .render import render_path, render_video
+from .render_sidecar import RenderSidecar, read_sidecar, reusable_render, save_sidecar, sidecar_path
 from .soundtrack import pick
 from .sources import Source, discover, output_name
 from .state import State, VideoRecord, file_sha256, load_state, save_state
-from .tracks import load_tracks, validate_tracks
+from .tracks import Track, load_tracks, validate_tracks
 
 ProgressFactory = Callable[[str, str], ProgressFn]
+
+
+def _state_path(cfg: Config, override: Path | None) -> Path:
+    return cfg.state_file if override is None else Path.cwd() / override
 
 
 def _save_state(path: Path, state: State) -> None:
@@ -64,7 +69,7 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
         raise FpvError(f"Cannot move {folder or source} to {done_dir}: {exc}") from exc
 
     if rendered is not None:
-        for path in (rendered, _thumbnail_path(rendered)):
+        for path in (sidecar_path(rendered), rendered, _thumbnail_path(rendered)):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
@@ -124,7 +129,6 @@ def _next_index(cfg: Config, taken: Iterable[int], playlist_titles: Iterable[str
     """Use the playlist as the shared source of truth for flight numbers across computers.
 
     Local records count because videos with pending playlist additions are absent from the playlist.
-    ``taken`` also holds numbers assigned earlier in this run, including dry runs that write no records.
     """
     playlist_numbers = (
         number for title in playlist_titles if (number := parse_title_number(cfg, title)) is not None
@@ -132,144 +136,251 @@ def _next_index(cfg: Config, taken: Iterable[int], playlist_titles: Iterable[str
     return max([cfg.start_index - 1, *taken, *playlist_numbers]) + 1
 
 
-def run(
-    cfg: Config,
-    *,
-    dry_run: bool,
-    unlisted: bool,
-    state_path: Path | None,
-    client_factory: Callable[[Config], youtube.YouTubeClient] | None = None,
-    rng: random.Random | None = None,
-    out: Callable[[str], None] = print,
-    progress: ProgressFactory | None = None,
-) -> int:
-    ffmpeg, ffprobe = resolve_binaries(cfg)
+def _source_digest(item: Source) -> str:
+    try:
+        return file_sha256(item.video)
+    except OSError as exc:
+        raise FpvError(f"Cannot read video {item.video}: {exc}") from exc
+
+
+def _render_tracks(cfg: Config, out: Callable[[str], None]) -> list[Track]:
     warnings: list[str] = []
     try:
-        tracks = validate_tracks(cfg, load_tracks(cfg), warnings=warnings)
+        return validate_tracks(cfg, load_tracks(cfg), warnings=warnings)
     finally:
         for warning in warnings:
             out(f"Warning: {warning}")
-    state_path = cfg.state_file if state_path is None else Path.cwd() / state_path
-    state = load_state(state_path)
-    taken = [record.index for record in state.videos.values()]
 
-    client = None
-    playlist_id = cfg.playlist_id or ""
-    if not dry_run:
-        if not playlist_id.strip():
-            raise FpvError("Run `fpv-uploader playlists` and set playlist_id in config.yaml.")
-        factory = youtube.connect if client_factory is None else client_factory
-        client = factory(cfg)
-    else:
-        out("Render only: flight numbers are provisional and use only local state and start_index.")
 
-    videos, notes = discover(cfg)
+def _sources(cfg: Config, out: Callable[[str], None]) -> list[Source]:
+    sources, notes = discover(cfg)
     for note in notes:
         out(f"Note: {note}")
-    if not videos:
+    if not sources:
         out(f"No videos to process in {cfg.videos_dir}.")
+    return sources
+
+
+def next_audio_cursor(cfg: Config, state: State, sources: Iterable[Source]) -> int:
+    # Read sidecars without hashing the source videos. A stale cursor may harmlessly skip a few tracks.
+    cursor = state.audio_cursor
+    for item in sources:
+        sidecar = read_sidecar(render_path(cfg, item.output_name))
+        if sidecar is not None:
+            cursor = max(cursor, sidecar.audio_cursor)
+    return cursor
+
+
+def _flight_text(cfg: Config, index: int, sidecar: RenderSidecar) -> tuple[str, str]:
+    return render_title(cfg, index), render_description(cfg, index, sidecar.tracks, sidecar.chapters)
+
+
+def _report_flight(label: str, title: str, sidecar: RenderSidecar, out: Callable[[str], None]) -> None:
+    timeline = sidecar.timeline
+    source_duration = timeline.n_source / timeline.fps if timeline is not None else sidecar.output_duration
+    out(f"{label} ({format_clock(round(source_duration))}) → {title}")
+    for track in sidecar.tracks:
+        out(f"  - {track.title} — {track.artist}")
+
+
+def _write_thumbnail(
+    cfg: Config, item: Source, rendered: Path, index: int, sidecar: RenderSidecar | None,
+    binaries: tuple[Path, Path],
+) -> None:
+    from . import thumbnail
+
+    timeline = sidecar.timeline if sidecar is not None else None
+    thumbnail.write(*binaries, item.video, index, cfg, _thumbnail_path(rendered),
+                    duration=sidecar.output_duration if sidecar is not None else None,
+                    to_source=timeline.to_source if timeline is not None else None)
+
+
+def render_source(
+    cfg: Config, item: Source, digest: str, *,
+    binaries: tuple[Path, Path], tracks: list[Track], rng: random.Random, audio_cursor: int,
+    label: str | None = None, out: Callable[[str], None] = print, progress: ProgressFactory | None = None,
+) -> RenderSidecar:
+    """Render one source and save the metadata needed to publish it."""
+    path = sidecar_path(render_path(cfg, item.output_name))
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise FpvError(f"Cannot delete render sidecar {path}: {exc}") from exc
+
+    label = item.relative if label is None else label
+    ffmpeg, ffprobe = binaries
+    duration = video_duration(ffprobe, item.video)
+    overlay = None
+    chapters = ""
+    if item.logs:
+        out(f"{label} ({format_clock(round(duration))}): flight folder")
+        overlay, chapters = _prepare_overlay(ffmpeg, ffprobe, item, duration, cfg, out, progress)
+    timeline = overlay.timeline if overlay is not None else None
+    output_duration = timeline.duration if timeline is not None else duration
+    selected, cursor = pick(cfg.audio_mode, tracks, output_duration, cfg.crossfade_seconds, rng, audio_cursor)
+    rendered = render_video(
+        ffmpeg, ffprobe, item.video, selected, cfg, overlay=overlay, name=item.output_name,
+        progress=progress("Rendering", "frames") if progress and overlay is not None else None,
+    )
+    try:
+        return save_sidecar(rendered, cfg, digest, tracks=selected, audio_cursor=cursor, chapters=chapters,
+                            output_duration=output_duration, timeline=timeline)
+    except OSError as exc:
+        raise FpvError(f"Cannot save render sidecar for {rendered}: {exc}") from exc
+
+
+def _playlist_id(cfg: Config) -> str:
+    if not cfg.playlist_id or not cfg.playlist_id.strip():
+        raise FpvError("Run `fpv-uploader playlists` and set playlist_id in config.yaml.")
+    return cfg.playlist_id
+
+
+def publish_source(
+    cfg: Config, item: Source, digest: str, *,
+    state: State, state_path: Path, client: youtube.YouTubeClient, unlisted: bool,
+    sidecar: RenderSidecar | None = None, label: str | None = None, out: Callable[[str], None] = print,
+) -> VideoRecord:
+    """Publish the supplied render or finish a previous upload."""
+    label = item.relative if label is None else label
+    record = state.videos.get(digest)
+    if record is not None:
+        rendered = render_path(cfg, output_name(record.source))
+        pending = record.pending
+        status = "already processed" if pending is None else f"resuming {pending} for {record.title}"
+        out(f"{label} → {status}")
+        if pending == "thumbnail":
+            _write_thumbnail(cfg, item, rendered, record.index, read_sidecar(rendered, digest), resolve_binaries(cfg))
+    else:
+        if sidecar is None:
+            raise FpvError(f"No rendered video supplied for {item.relative}.")
+        rendered = render_path(cfg, item.output_name)
+        binaries = resolve_binaries(cfg)
+        playlist_titles = client.playlist_titles(_playlist_id(cfg))
+        index = _next_index(cfg, (entry.index for entry in state.videos.values()), playlist_titles)
+        title, description = _flight_text(cfg, index, sidecar)
+        _report_flight(label, title, sidecar, out)
+        _write_thumbnail(cfg, item, rendered, index, sidecar, binaries)
+        privacy = "unlisted" if unlisted else "public"
+        youtube_id = client.upload(rendered, title, description, privacy, cfg, progress=out)
+        record = VideoRecord(
+            source=item.relative,
+            index=index,
+            title=title,
+            youtube_id=youtube_id,
+            playlist_item_id=None,
+            tracks=[track.file for track in sidecar.tracks],
+            uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        )
+        state.videos[digest] = record
+        # Renders can be published in any order. Never move back to tracks that were already used.
+        state.audio_cursor = max(state.audio_cursor, sidecar.audio_cursor)
+        _save_state(state_path, state)
+
+    if record.pending == "thumbnail":
+        client.set_thumbnail(record.youtube_id, _thumbnail_path(rendered))
+        record.thumbnail_set = True
+        _save_state(state_path, state)
+    if record.pending == "playlist addition":
+        record.playlist_item_id = client.add_to_playlist_top(_playlist_id(cfg), record.youtube_id)
+        _save_state(state_path, state)
+    _finish_video(item, cfg.done_dir, rendered)
+    return record
+
+
+def render(
+    cfg: Config, *, state_path: Path | None = None, force: bool = False, rng: random.Random | None = None,
+    out: Callable[[str], None] = print, progress: ProgressFactory | None = None,
+) -> int:
+    binaries = resolve_binaries(cfg)
+    tracks = _render_tracks(cfg, out)
+    state = load_state(_state_path(cfg, state_path))
+    out("Render only: flight numbers are provisional and use only local state and start_index.")
+    sources = _sources(cfg, out)
+    if not sources:
         return 0
 
     rng = random.Random() if rng is None else rng
-    privacy = "unlisted" if unlisted else "public"
-    uploaded: list[VideoRecord] = []
+    index = _next_index(cfg, (entry.index for entry in state.videos.values()), [])
     rendered_count = 0
-    already_done: list[str] = []
-    for number, item in enumerate(videos, start=1):
-        source = item.video
-        try:
-            digest = file_sha256(source)
-        except OSError as exc:
-            raise FpvError(f"Cannot read video {source}: {exc}") from exc
-
-        label = f"[{number}/{len(videos)}] {item.relative}"
+    for number, item in enumerate(sources, start=1):
+        digest = _source_digest(item)
+        label = f"[{number}/{len(sources)}] {item.relative}"
         record = state.videos.get(digest)
-        output_duration = None
-        timeline = None
         if record is not None:
-            rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
-            if record.thumbnail_set and record.playlist_item_id:
-                out(f"{label} → already processed")
-                if client is not None:
-                    _finish_video(item, cfg.done_dir, rendered)
-                already_done.append(item.relative)
-                continue
-            pending = "playlist addition" if record.thumbnail_set else "thumbnail"
-            if client is None:
-                out(f"{label} → {pending} pending")
-                continue
-            out(f"{label} → resuming {pending} for {record.title}")
-            index = record.index
+            pending = record.pending
+            status = "already processed" if pending is None else f"{pending} pending"
+            out(f"{label} → {status}")
+            continue
+        rendered = render_path(cfg, item.output_name)
+        sidecar = None if force else reusable_render(rendered, digest)
+        if sidecar is not None and sidecar.matches_settings(cfg):
+            out(f"{label} → already rendered")
         else:
-            duration = video_duration(ffprobe, source)
-            timed_label = f"{label} ({format_clock(round(duration))})"
-            overlay = None
-            chapters = ""
-            if item.logs:
-                out(f"{timed_label}: flight folder")
-                overlay, chapters = _prepare_overlay(ffmpeg, ffprobe, item, duration, cfg, out, progress)
-                if overlay is not None:
-                    timeline = overlay.timeline
-            output_duration = timeline.duration if timeline is not None else duration
-            selected, cursor = pick(
-                cfg.audio_mode, tracks, output_duration, cfg.crossfade_seconds, rng, state.audio_cursor
-            )
-            rendered = render_video(
-                ffmpeg, ffprobe, source, selected, cfg, overlay=overlay, name=item.output_name,
-                progress=progress("Rendering", "frames") if progress and overlay is not None else None,
-            )
+            sidecar = render_source(cfg, item, digest, binaries=binaries, tracks=tracks, rng=rng,
+                                    audio_cursor=next_audio_cursor(cfg, state, sources),
+                                    label=label, out=out, progress=progress)
+            title, description = _flight_text(cfg, index, sidecar)
+            _report_flight(label, title, sidecar, out)
+            _write_thumbnail(cfg, item, rendered, index, sidecar, binaries)
+            out(description)
+            out(f"Rendered video: {rendered}")
+            out(f"Thumbnail: {_thumbnail_path(rendered)}")
+            rendered_count += 1
+        index += 1
+    out(f"Rendered {rendered_count} video(s) to {cfg.output_dir}. Nothing was uploaded.")
+    return 0
 
-            index = _next_index(cfg, taken, client.playlist_titles(playlist_id) if client is not None else [])
-            taken.append(index)
-            title = render_title(cfg, index)
-            description = render_description(cfg, index, selected, chapters)
-            out(f"{timed_label} → {title}")
-            for track in selected:
-                out(f"  - {track.title} — {track.artist}")
 
-        thumbnail_path = _thumbnail_path(rendered)
-        if record is None or not record.thumbnail_set:
-            from . import thumbnail
+def _publish_sources(
+    cfg: Config, *, render_missing: bool, unlisted: bool, state_path: Path | None,
+    client_factory: Callable[[Config], youtube.YouTubeClient] | None,
+    rng: random.Random | None, out: Callable[[str], None], progress: ProgressFactory | None,
+) -> int:
+    state_path = _state_path(cfg, state_path)
+    state = load_state(state_path)
+    factory = youtube.connect if client_factory is None else client_factory
 
-            thumbnail.write(ffmpeg, ffprobe, source, index, cfg, thumbnail_path, duration=output_duration,
-                            to_source=timeline.to_source if timeline is not None else None)
+    def connect() -> youtube.YouTubeClient:
+        _playlist_id(cfg)
+        return factory(cfg)
 
+    client = connect() if render_missing else None
+    sources = _sources(cfg, out)
+    if not sources and render_missing:
+        return 0
+
+    rng = random.Random() if rng is None else rng
+    tracks = None
+    uploaded: list[VideoRecord] = []
+    already_done: list[str] = []
+    for number, item in enumerate(sources, start=1):
+        digest = _source_digest(item)
+        label = f"[{number}/{len(sources)}] {item.relative}"
+        record = state.videos.get(digest)
+        sidecar = None
         if record is None:
-            if client is None:
-                out(description)
-                out(f"Rendered video: {rendered}")
-                out(f"Thumbnail: {thumbnail_path}")
-                state.audio_cursor = cursor
-                rendered_count += 1
-                continue
+            sidecar = reusable_render(render_path(cfg, item.output_name), digest)
+            if sidecar is None or not sidecar.matches_settings(cfg):
+                if not render_missing:
+                    status = "not rendered" if sidecar is None else "rendered with other settings, render it again"
+                    out(f"{label} → {status}")
+                    continue
+                if tracks is None:
+                    tracks = _render_tracks(cfg, out)
+                sidecar = render_source(cfg, item, digest, binaries=resolve_binaries(cfg), tracks=tracks,
+                                        rng=rng, audio_cursor=next_audio_cursor(cfg, state, sources),
+                                        label=label, out=out, progress=progress)
+        elif record.pending is None:
+            already_done.append(item.relative)
+        if client is None:
+            client = connect()
+        published = publish_source(cfg, item, digest, state=state, state_path=state_path, client=client,
+                                   unlisted=unlisted, sidecar=sidecar, label=label, out=out)
+        if record is None:
+            uploaded.append(published)
 
-            youtube_id = client.upload(rendered, title, description, privacy, cfg, progress=out)
-            record = VideoRecord(
-                source=item.relative,
-                index=index,
-                title=title,
-                youtube_id=youtube_id,
-                playlist_item_id=None,
-                tracks=[track.file for track in selected],
-                uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-            )
-            state.videos[digest] = record
-            state.audio_cursor = cursor
-            _save_state(state_path, state)
-            uploaded.append(record)
-
-        if not record.thumbnail_set:
-            client.set_thumbnail(record.youtube_id, thumbnail_path)
-            record.thumbnail_set = True
-            _save_state(state_path, state)
-        if not record.playlist_item_id:
-            record.playlist_item_id = client.add_to_playlist_top(playlist_id, record.youtube_id)
-            _save_state(state_path, state)
-        _finish_video(item, cfg.done_dir, rendered)
-
-    if dry_run:
-        out(f"Rendered {rendered_count} video(s) to {cfg.output_dir}. Nothing was uploaded.")
+    if client is None:
+        out("Nothing is ready to publish. Run `fpv-uploader render` first.")
         return 0
     out(f"{len(uploaded)} video(s) uploaded")
     for record in uploaded:
@@ -278,3 +389,20 @@ def run(
     for name in already_done:
         out(f"  - {name}")
     return 0
+
+
+def publish(
+    cfg: Config, *, unlisted: bool = False, state_path: Path | None = None,
+    client_factory: Callable[[Config], youtube.YouTubeClient] | None = None, out: Callable[[str], None] = print,
+) -> int:
+    return _publish_sources(cfg, render_missing=False, unlisted=unlisted, state_path=state_path,
+                            client_factory=client_factory, rng=None, out=out, progress=None)
+
+
+def run(
+    cfg: Config, *, unlisted: bool = False, state_path: Path | None = None,
+    client_factory: Callable[[Config], youtube.YouTubeClient] | None = None,
+    rng: random.Random | None = None, out: Callable[[str], None] = print, progress: ProgressFactory | None = None,
+) -> int:
+    return _publish_sources(cfg, render_missing=True, unlisted=unlisted, state_path=state_path,
+                            client_factory=client_factory, rng=rng, out=out, progress=progress)
