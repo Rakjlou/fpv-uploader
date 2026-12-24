@@ -217,9 +217,11 @@ class Station:
             for digest, record in reversed(state.videos.items()):
                 if digest in seen:
                     continue
+                # The playlist is the last upload step. Uploads from before custom thumbnails have an entry
+                # there without a thumbnail, and nothing is left to do for them.
                 name = f"{record.source} · #{record.index}" if record.source in names else record.source
                 names.add(name)
-                records.append(Recording(name, Status.PROBLEM if record.pending else Status.PUBLISHED,
+                records.append(Recording(name, Status.PUBLISHED if record.playlist_item_id else Status.PROBLEM,
                                          digest=digest, record=record, problem="Source missing. Restore it to resume."))
             self._media_cache, self._image_cache = cache, images
             return records, result.notes

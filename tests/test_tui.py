@@ -12,7 +12,7 @@ from fpv_uploader import cli, importer, link, msp, pipeline, youtube
 from fpv_uploader.config import load_config
 from fpv_uploader.errors import FpvError
 from fpv_uploader.render_sidecar import RenderTrack, save_sidecar
-from fpv_uploader.state import VideoRecord, save_state
+from fpv_uploader.state import State, VideoRecord, save_state
 from fpv_uploader.sync import SyncError
 from fpv_uploader.tui.app import import_caption
 from fpv_uploader.tui.station import Station
@@ -798,3 +798,13 @@ def test_trace_thins_pictures_and_keeps_all_motion():
     trace.add(object(), 1.0)
     assert len(trace.samples) == KEPT_PICTURES and [trace.samples[0].time, trace.samples[-1].time] == [0, 179]
     assert len(trace.times) == 180 and trace.rates.shape == (3, 180) and len(trace.later) == 1
+
+
+def test_old_uploads_without_a_thumbnail_are_published(rig):
+    records = {"old": VideoRecord("old/PICT1.AVI", 25, "Flight #25", "a", "entry", [], ""),
+               "cut": VideoRecord("cut/PICT1.AVI", 26, "Flight #26", "b", None, [], "")}
+    save_state(rig.cfg.state_file, State(audio_cursor=0, videos=records))
+    rig.station.start()
+    rig.pump()
+    assert {r.name: r.status for r in rig.station.recordings} == {
+        "old/PICT1.AVI": "Published", "cut/PICT1.AVI": "Problem"}
