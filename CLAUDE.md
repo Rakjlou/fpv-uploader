@@ -42,7 +42,12 @@ are cached by device, inode, size and modification time, including across link r
 a separate revision for changes to the imported-video index. Polling checks the mount during an
 import. Import, render and publish can run together, with exclusive render, link and publish access to
 each recording. Import handoff follows the imported folders through linking. Use the stub station in
-`scripts/tui_screenshots.py` to capture the six review views.
+`scripts/tui_screenshots.py` to capture the seven review views.
+
+**Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
+`sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
+`tui/scope.py` draws these items: optical flow live, then the other scenes in slow motion, paced by
+their arrival times. The last five traces stay on their recordings, in memory only.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
 - `sources.scan` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`). It returns usable sources, notes, folders ready for linking, and errors by path. The CLI uses `sources.discover` to require all folders to be usable before processing.

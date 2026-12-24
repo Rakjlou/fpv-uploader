@@ -27,6 +27,12 @@ def parse_clock(stamp: str) -> int | None:
 class JobObserver:
     """Observe the current stage and provide a cancellation checkpoint."""
 
+    # The sync builds its trace items only for an observer that shows them.
+    wants_sync = False
+
+    def sync(self, item: object) -> None:
+        """Receive one item of sync_trace.py."""
+
     def stage(self, name: str) -> None:
         pass
 

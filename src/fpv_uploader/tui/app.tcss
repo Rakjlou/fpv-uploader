@@ -55,7 +55,12 @@ Readout { height: auto; margin: 0 0 1 0; }
 #templates-dialog Input, #templates-dialog TextArea { background: $panel; }
 ModalScreen { align: center middle; background: $background 80%; }
 .dialog-buttons { height: 1; align: right middle; margin-top: 1; }
+SyncScope { height: 1fr; text-wrap: nowrap; overflow: hidden; }
+#replay-dialog { background: $surface; border-top: solid $accent; padding: 0 2; width: 116; max-width: 96%; height: 95%; }
+#replay-scope { background: $surface; }
+#replay-controls { height: 1; color: $text-muted; }
 .chips { height: 1; margin: 1 0; }
+.buttons { height: 1; margin-top: 1; }
 .-narrow #view { padding: 0 1; }
 .-narrow .left { margin-right: 1; }
 .-narrow #actions { padding: 0 1; }

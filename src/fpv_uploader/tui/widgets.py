@@ -12,7 +12,8 @@ from ..osd_font import FONT
 
 AMBER, GREEN, RED, MUTED = "#FFBB00", "#5FD38D", "#FF4B3E", "#8B8D8A"
 OSD_WHITE, SURFACE = "#ECEAE2", "#1A1C1F"
-CLIP_COLORS = ("#6CB6FF", "#E58CFF", "#FFB37A", "#7FE0D0")
+BLUE = "#6CB6FF"
+CLIP_COLORS = (BLUE, "#E58CFF", "#FFB37A", "#7FE0D0")
 
 
 def checked(value):

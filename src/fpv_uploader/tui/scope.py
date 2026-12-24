@@ -1,8 +1,14 @@
-"""Draw the captured sync evidence with terminal pixels and the mock's job clock."""
+"""Draw with terminal pixels what the synchronization computed for this flight.
+
+The items of sync_trace.py are the only input. Optical flow takes long enough to follow live. The search,
+refinement and verification finish within seconds, so they play in slow motion from the time each item
+arrived, while the render goes on. A scene's position is a function of those times and the clock: a widget
+that the view mounts again continues where the previous one stopped.
+"""
 
 from functools import lru_cache
 from itertools import groupby
-from time import monotonic
+from textwrap import wrap
 
 import numpy as np
 from rich.segment import Segment
@@ -14,17 +20,25 @@ from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widgets import Static
 
-from model import SYNC_SCENE_SECONDS, TRACE_PATH, duration
-from widgets import AMBER, GREEN, MUTED, OSD_WHITE, RED, SURFACE
+from ..console import format_clock
+from ..sync_trace import RefineTrace, SearchTrace, VerifyTrace
+from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE
 
-BLUE = "#6CB6FF"
 AXES = ("ROLL", "PITCH", "YAW")
-SCENES = ("OPTICAL FLOW", "GLOBAL SEARCH", "REFINE", "VERIFY")
-CAPTIONS = ("Measuring camera motion between frames", "Trying every offset at 21 drift rates",
-            "Sliding the video onto the gyro", "Checking each 10-second window on its own")
-LOCK_SECONDS = 1
-REFINE_HOLD = .20
-SEARCH_SCAN_STEPS = 12
+# Keyed like TITLES: optical flow has no item.
+SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8}
+MIN_WIDTH, MIN_HEIGHT = 32, 7  # cells, below which the scope stays empty
+LOCK_SECONDS = 1               # SYNC LOCK shows for the end of the verification scene
+REFINE_HOLD = .20              # fraction of its scene during which the refined clock stays still
+SEARCH_SCAN_STEPS = 12         # steps of the scan line across one drift rate
+LIVE_FLOW_SECONDS = .25          # s between live repaints: more often slows the optical flow it shows
+CURVE_POINTS = 2000            # motion samples drawn at most, more than the plot has dots
+TITLES = {
+    type(None): ("OPTICAL FLOW", "Measuring camera motion between frames"),
+    SearchTrace: ("GLOBAL SEARCH", "Trying every offset at {} drift rates"),
+    RefineTrace: ("REFINE", "Sliding the video onto the gyro"),
+    VerifyTrace: ("VERIFY", "Checking each 10-second window on its own"),
+}
 DEEP_AMBER = "#5A3A00"
 OUTLIER = "#AC706B"
 BRAILLE_BITS = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), np.uint8)
@@ -42,14 +56,6 @@ def heat_palette():
 
 
 HEAT_PALETTE = heat_palette()
-
-
-def load_trace():
-    try:
-        with np.load(TRACE_PATH, allow_pickle=False) as archive:
-            return dict(archive)
-    except FileNotFoundError:
-        return None
 
 
 def raster(x, y, width, height):
@@ -113,20 +119,20 @@ def half_rows(values, palette):
     return rows
 
 
-def frame_pixels(trace, index, width, height):
-    gray = trace["frames_gray"][index]
+def frame_pixels(sample, width, height):
+    """Palette indices of the frame and its tracked points, two pixels per terminal row."""
+    gray = sample.frame
     source_h, source_w = gray.shape
     y = (np.arange(height * 2) + .5) / (height * 2)
     x = (np.arange(width) + .5) / width
     low, high = np.percentile(gray, (2, 98))
-    sample = gray[(y * source_h).astype(int)[:, None], (x * source_w).astype(int)]
-    image = np.rint(np.clip((sample - low) / max(high - low, 1), 0, 1) * (len(GRAY_PALETTE) - 1))
-    mask_start, mask_end = trace["mask_bounds"]
+    scaled = gray[(y * source_h).astype(int)[:, None], (x * source_w).astype(int)]
+    image = np.rint(np.clip((scaled - low) / max(high - low, 1), 0, 1) * (len(GRAY_PALETTE) - 1))
+    mask_start, mask_end = sample.mask
     image[(y < mask_start) | (y >= mask_end)] *= .55
     image = image.astype(np.uint8)
 
-    p0, p1 = (trace[key][index] for key in ("frames_p0", "frames_p1"))
-    inlier = trace["frames_inlier"][index]
+    p0, p1, inlier = sample.p0, sample.p1, sample.inlier
     scale = np.array((width / source_w, height * 2 / source_h))
     valid = np.isfinite(p0).all(axis=1) & np.isfinite(p1).all(axis=1)
     valid &= ((p1 >= 0) & (p1 < (source_w, source_h))).all(axis=1)
@@ -151,6 +157,20 @@ def legend(*labels):
     return Text("  ·  ", end="").join(Text(name, color, end="") for name, color in labels)
 
 
+def moments(values, present):
+    """Mean and deviation of each axis over the samples `present`."""
+    count = np.maximum(present.sum(axis=1, keepdims=True), 1)
+    mean = np.where(present, values, 0).sum(axis=1, keepdims=True) / count
+    deviation = np.sqrt(np.where(present, (values - mean) ** 2, 0).sum(axis=1, keepdims=True) / count)
+    return mean, np.maximum(deviation, 1e-12)
+
+
+def normalise(values):
+    """Zero mean and unit deviation on each axis. Missing samples stay missing."""
+    mean, deviation = moments(values, np.isfinite(values))
+    return (values - mean) / deviation
+
+
 def axis_rows(height):
     return np.diff(np.linspace(0, height, 4, dtype=int))
 
@@ -162,7 +182,10 @@ def axis_plot(height, width, x, primary, *, label_w=6, other_x=None, secondary=N
         if not h:
             continue
         axis_title = name if correlation is None else f"{name}  r {correlation[i]:.2f}"
-        span = 3 if secondary is None else max(3, np.nanmax(np.abs((primary[i], secondary[i]))))
+        span = 3
+        if secondary is not None:
+            values = np.abs((primary[i], secondary[i]))
+            span = max(span, values[np.isfinite(values)].max(initial=0))
 
         def dots(t, values):
             return raster(t * (plot_w * 2 - 1), (.5 - values[i] / (2 * span)) * (h * 4 - 1), plot_w * 2, h * 4)
@@ -176,30 +199,54 @@ def axis_plot(height, width, x, primary, *, label_w=6, other_x=None, secondary=N
     return rows
 
 
+def playback(later, now):
+    """Return the index of the scene on screen at `now` and its progress from 0 to 1.
+
+    A scene starts when the previous one ends, or when its item arrives if that is later.
+    """
+    end = later[0][0]
+    for i, (at, item) in enumerate(later):
+        begin = max(end, at)
+        if now < begin:
+            return i - 1, 1.0
+        end = begin + SCENE_SECONDS[type(item)]
+        if now < end:
+            return i, (now - begin) / (end - begin)
+    return len(later) - 1, 1.0
+
+
 class SyncScope(Static):
     """Change only this widget when a scene advances, keeping the checklist and GO in place."""
 
-    def __init__(self, trace, *, replay=False, **kwargs):
+    def __init__(self, record, **kwargs):
         super().__init__(markup=False, **kwargs)
-        self.trace, self.replay = trace, replay
-        self.scene, self.progress, self.simulated = 0, 0.0, ""
-        self.animation = True
+        self.trace = record.trace
+        self.shown = None  # the arguments of state(), kept for a resize
         self.last = None
         self.heat = {}
-        self.verify_windows = trace["verify_windows"][np.argsort(trace["verify_windows"][:, 0])]
         self.verify_shown = 0
-        self.image_rates = self.normalise(trace["image_rates"])
-        self.curve = trace["window_shift_curve"][np.argsort(trace["window_shift_curve"][:, 0])]
+        self.live_drawn = float("-inf")
         self.strips = []
 
-    @staticmethod
-    def normalise(values):
-        scalars = np.nanstd(values, axis=1, keepdims=True)
-        return (values - np.nanmean(values, axis=1, keepdims=True)) / np.maximum(scalars, 1e-12)
+    def play(self, now, *, error="", synced=False):
+        """Follow a render: the latest flow sample, then the other scenes in slow motion.
 
-    def state(self, scene, progress, simulated=""):
-        self.scene, self.progress, self.simulated = scene, min(1.0, max(0.0, progress)), simulated
-        self.animation = self.app.animation_level != "none"
+        `synced` says that the render has left the sync stages. After an `error` the last real scene stays.
+        """
+        later = self.trace.later
+        if not later:
+            if self.trace.samples and (error or now - self.live_drawn >= LIVE_FLOW_SECONDS):
+                self.live_drawn = now
+                self.state(None, 1.0, error=error)
+            return
+        index, progress = (len(later) - 1, 1.0) if error else playback(later, now)
+        last = len(later) - 1
+        behind = (index, progress) != (last, 1.0) and (synced or index < last)
+        self.state(later[index][1], progress, note="Replay in slow motion" if behind else "", error=error)
+
+    def state(self, item, progress, *, note="", error=""):
+        """Show the scene of `item`, or optical flow when it is None, at `progress` from 0 to 1."""
+        self.shown = item, min(1.0, max(0.0, progress)), note, error
         self.refresh_frame()
 
     def on_resize(self):
@@ -207,52 +254,70 @@ class SyncScope(Static):
         self.refresh_frame()
 
     def refresh_frame(self):
-        width, height = self.content_size
-        if width < 32 or height < 7:
+        if self.shown is None:
             return
-        t = self.trace
-        p = self.progress if self.animation else 1.0
-        frame = min(len(t["frames_gray"]) - 1, int(p * len(t["frames_gray"])))
-        drifts = len(t["search_drifts"])
-        sweep_steps = drifts * SEARCH_SCAN_STEPS
-        scored, edge = divmod(min(sweep_steps, int(p / .85 * sweep_steps)), SEARCH_SCAN_STEPS)
-        search_done = p >= .90
-        refine_progress = min(1 - REFINE_HOLD, p)
-        verify_time = p * SYNC_SCENE_SECONDS[3]
-        lock_at = SYNC_SCENE_SECONDS[3] - LOCK_SECONDS
-        lock = self.animation and verify_time >= lock_at
-        # Leave two normal repaint intervals between the last landing and the lock.
-        windows = min(len(self.verify_windows), int(verify_time / (lock_at - .24) * len(self.verify_windows)))
-        flash_from = min(windows, self.verify_shown) if self.animation and not lock else windows
-        self.verify_shown = windows if self.scene == 3 else 0
-        position = (frame, (scored, edge, search_done), round(refine_progress * 100),
-                    (windows, flash_from, lock))[self.scene]
-        key = (width, height, self.scene, position, self.simulated)
+        item, p, note, error = self.shown
+        width, height = self.content_size
+        if width < MIN_WIDTH or height < MIN_HEIGHT:
+            self.last, self.strips = None, []
+            self.refresh()
+            return
+        animation = self.app.animation_level != "none"
+        p = p if animation else 1.0
+        windows = flash_from = 0
+        lock = False
+        if item is None:
+            samples = self.trace.samples
+            position = len(samples), min(len(samples) - 1, int(p * len(samples)))
+        elif isinstance(item, SearchTrace):
+            sweep_steps = len(item.drifts) * SEARCH_SCAN_STEPS
+            position = (*divmod(min(sweep_steps, int(p / .85 * sweep_steps)), SEARCH_SCAN_STEPS), p >= .90)
+        elif isinstance(item, RefineTrace):
+            position = round(min(1 - REFINE_HOLD, p) * 100)
+        else:
+            seconds = SCENE_SECONDS[VerifyTrace]
+            verify_time = p * seconds
+            lock_at = seconds - LOCK_SECONDS
+            lock = item.sd is not None and not error and verify_time >= lock_at
+            # Leave two normal repaint intervals between the last landing and the lock.
+            windows = min(len(item.windows), int(verify_time / (lock_at - .24) * len(item.windows)))
+            flash_from = min(windows, self.verify_shown) if animation and not lock else windows
+            position = windows, flash_from, lock
+        self.verify_shown = windows
+        key = width, height, id(item), position, note, error
         if key == self.last:
             return
         self.last = key
-        title = Text(SCENES[self.scene], "bold", end="")
-        if self.replay:
-            title.append("  ·  Replay of a recorded flight", MUTED)
-        caption = "  ·  " + CAPTIONS[self.scene]
-        if not self.replay or len(title) + len(caption) <= width:
-            title.append(caption)
-        if self.simulated:
-            title.append("   Simulated failure", RED)
-        if self.scene == 0:
-            body = self.optical(width, height - 2, frame)
-        elif self.scene == 1:
-            body = self.search(width, height - 1, scored, edge, search_done)
-        elif self.scene == 2:
-            body = self.refine(width, height - 2, refine_progress)
+
+        name, caption = TITLES[type(item)]
+        if isinstance(item, SearchTrace):
+            caption = caption.format(len(item.drifts))
+        title = Text(name, "bold", end="")
+        if item is not None and item.cycles > 1:
+            title.append(f"  ·  Power cycle {item.cycle}/{item.cycles}", AMBER)
+        if note:
+            title.append(f"  ·  {note}", MUTED)
+        if len(title) + len(caption) + 5 <= width:
+            title.append("  ·  " + caption)
+
+        failure = [Text(row, RED, end="") for row in wrap(error, width, max_lines=3)]
+        if height - len(failure) < MIN_HEIGHT:
+            failure = []  # the checklist shows the error in full
+        height -= len(failure)
+        if item is None:
+            body = self.optical(width, height - 2, position[1])
+        elif isinstance(item, SearchTrace):
+            body = self.search(item, width, height - 1, *position)
+        elif isinstance(item, RefineTrace):
+            body = self.refine(item, width, height - 2, position / 100)
         else:
-            body = self.verify(width, height - 1, windows, flash_from, lock)
+            body = self.verify(item, width, height - 1, windows, flash_from, lock)
         # The plots already use terminal coordinates. Give Textual rows directly to skip text layout.
         style, console = self.rich_style, self.app.console
         self.strips = [
             Strip(Segment.apply_style(row.render(console), style + console.get_style(row.style)))
             if isinstance(row, Text) else Strip(Segment.apply_style(row, style))
-            for row in (title, *body)
+            for row in (title, *body, *failure)
         ]
         self.refresh()
 
@@ -261,30 +326,33 @@ class SyncScope(Static):
 
     def render_line(self, y):
         if y < len(self.strips):
-            return self.strips[y]
+            return self.strips[y].adjust_cell_length(self.content_size.width, self.rich_style)
         return Strip.blank(self.content_size.width, self.rich_style)
 
     def optical(self, width, height, index):
-        t = self.trace
-        source_h, source_w = t["frames_gray"].shape[1:]
+        sample = self.trace.samples[index]
+        source_h, source_w = sample.frame.shape
         aspect = 2 * source_w / source_h
         image_w = min(int(width * .55), round(height * aspect))
         image_h = min(height, max(1, round(image_w / aspect)))
-        pixels = frame_pixels(t, index, image_w, image_h).tolist()
+        pixels = frame_pixels(sample, image_w, image_h).tolist()
         image = [
             [Segment("▀" * sum(1 for _ in run), half_style(FLOW_PALETTE[a], FLOW_PALETTE[b]))
              for (a, b), run in groupby(zip(top, bottom))]
             for top, bottom in zip(pixels[::2], pixels[1::2])
         ]
-        time, _, dx, dy, angle = t["frames_motion"][index]
         labels = legend(("Video inliers", AMBER), ("Rejected", MUTED))
-        motion = f"dx {dx:+.1f} px  dy {dy:+.1f} px  roll {angle:+.1f}°" if np.isfinite(dx) else "No affine motion"
-        detail = f"   Video {time:.2f} s   {motion}"
+        motion = (f"dx {sample.dx:+.1f} px  dy {sample.dy:+.1f} px  roll {sample.roll:+.1f}°"
+                  if np.isfinite(sample.dx) else "No affine motion")
+        detail = f"   Video {sample.time:.2f} s   {motion}"
         if len(labels) + len(detail) <= width:
             labels.append(detail)
-        end = np.searchsorted(t["image_time"], time, side="right")
-        x = t["image_time"][:end] / max(time, 1e-9)
-        curves = axis_plot(height, width - image_w - 2, x, self.image_rates[:, :end])
+        times = self.trace.times
+        # Up to the sampled pair, whose motion is missing when it had none.
+        end = np.searchsorted(times, sample.times[-1:].max(initial=sample.time), side="right")
+        stride = max(1, -(-end // CURVE_POINTS))
+        curves = axis_plot(height, width - image_w - 2, times[:end:stride] / max(sample.time, 1e-9),
+                           normalise(self.trace.rates[:, :end:stride]))
         top = (height - image_h) // 2
         style = Style.null()
         blank = [Segment(" " * image_w, style)]
@@ -296,26 +364,24 @@ class SyncScope(Static):
             for row, curve in zip(image, curves)
         )]
 
-    def search(self, width, height, scored, edge, done):
-        t = self.trace
-        drifts, edges = t["search_drifts"], t["search_edges"]
+    def search(self, t, width, height, scored, edge, done):
+        drifts, edges = t.drifts, t.edges
         n = len(drifts)
         label_w = 7
         columns = width - label_w
         profile_h = 4 if height >= n + 7 else 3 if 2 * (height - 6) >= n else 1
         pixels = 2 * max(1, height - profile_h - 3)
-        if columns not in self.heat:
-            scores = t["search_heat"]
-            low, high = float(np.median(scores)), float(scores.max())
-            strength = np.clip((scores - low) / max(high - low, 1e-9), 0, 1)
+        if (id(t), columns) not in self.heat:
+            low, high = float(np.median(t.heat)), float(t.heat.max())
+            strength = np.clip((t.heat - low) / max(high - low, 1e-9), 0, 1)
             # Max-pool to the display columns so even the narrowest peak remains visible.
-            if columns <= scores.shape[1]:
-                starts = (np.arange(columns) * scores.shape[1] + columns - 1) // columns
+            if columns <= strength.shape[1]:
+                starts = (np.arange(columns) * strength.shape[1] + columns - 1) // columns
                 strength = np.maximum.reduceat(strength, starts, axis=1)
             else:
-                strength = strength[:, np.arange(columns) * scores.shape[1] // columns]
-            self.heat[columns] = strength
-        strength = self.heat[columns]
+                strength = strength[:, np.arange(columns) * strength.shape[1] // columns]
+            self.heat[id(t), columns] = strength
+        strength = self.heat[id(t), columns]
         heat = np.rint((len(HEAT_PALETTE) - 1) * strength ** 1.65).astype(np.uint8)
         heat[scored:] = 0
         peak = np.max(strength[:scored], axis=0, initial=0)
@@ -328,32 +394,38 @@ class SyncScope(Static):
         if pixels >= n:
             drift_bins = np.arange(pixels) * n // pixels
             display = heat[drift_bins]
-            drift_y = lambda i: (np.searchsorted(drift_bins, i) + np.searchsorted(drift_bins, i + 1) - 1) // 2
+
+            def drift_y(i):
+                return (np.searchsorted(drift_bins, i) + np.searchsorted(drift_bins, i + 1) - 1) // 2
         else:
             starts = (np.arange(pixels) * n + pixels - 1) // pixels
             display = np.maximum.reduceat(heat, starts, axis=0)
-            drift_y = lambda i: i * pixels // n
+
+            def drift_y(i):
+                return i * pixels // n
 
         def offset_x(offset):
-            return min(columns - 1, int((offset - edges[0]) / (edges[-1] - edges[0]) * columns))
+            return min(columns - 1, max(0, int((offset - edges[0]) / (edges[-1] - edges[0]) * columns)))
 
         heading = Text("ms/s   ", MUTED, end="")
         runner_row, runner_col = -1, -1
         if done:
-            offset, _, score = t["winner"]
+            offset, _, score = t.winner
             col = offset_x(offset)
             label = f"{offset:+.1f} s  score {score:.2f}"
             if col + 3 + len(label) <= columns:
                 heading.append(" " * col + "▼  " + label, f"bold {OSD_WHITE}")
             else:
                 heading.append(label.rjust(col - 2) + "  ▼", f"bold {OSD_WHITE}")
-            rival, drift, _ = t["rival"]
-            if np.isfinite(rival):
+            if t.rival:
+                rival, drift = t.rival
                 runner_row = drift_y(np.argmin(np.abs(drifts - drift))) // 2
                 runner_col = offset_x(rival)
 
         lines = [heading]
-        drift_labels = {0: "-5", drift_y(n // 2) // 2: "0", pixels // 2 - 1: "+5"}
+        # The ends of the axis win over its middle when only two rows are left.
+        drift_labels = {drift_y(n // 2) // 2: "0", 0: f"{drifts[0] * 1000:+.0f}",
+                        pixels // 2 - 1: f"{drifts[-1] * 1000:+.0f}"}
         for i, row in enumerate(half_rows(display, HEAT_PALETTE)):
             if i == runner_row:
                 background = HEAT_PALETTE[min(display[2 * i:2 * i + 2, runner_col])]
@@ -369,66 +441,73 @@ class SyncScope(Static):
         ticks += last.rjust(columns - len(ticks))
         lines.append(Text(" " * label_w + ticks, MUTED, end=""))
         if done:
-            ratio = self.simulated or f"Ratio {float(t['ratio']):.2f}, needs {float(t['min_ratio']):.2f}"
-            summary = Text(ratio, RED if self.simulated else "", end="")
+            summary = Text(f"Ratio {t.ratio:.2f}, needs {t.min_ratio:.2f}",
+                           RED if t.ratio < t.min_ratio else "", end="")
             if runner_col >= 0:
                 summary.append("   ▾ Runner-up", MUTED)
         else:
             summary = Text(f"{scored} / {n} drift rates scored", end="")
         return [*lines, summary]
 
-    def refine(self, width, height, progress):
-        t = self.trace
-        times, candidates = t["window_time"], t["candidates"]
-        start, end = float(t["window_start"]), float(t["window_end"])
+    def shift_scores(self, t):
+        """The verification's scores around the clock for the window shown in the refinement, if it got there."""
+        for _, item in self.trace.later:
+            if isinstance(item, VerifyTrace) and item.cycle == t.cycle:
+                i = int(np.argmin(np.abs(item.windows[:, 0] - t.start)))
+                if np.isfinite(item.scores[i]).any():
+                    return item.shifts, item.scores[i]
+        return None
+
+    def refine(self, t, width, height, progress):
         label_w = 15
-        final_offset, final_drift = t["clock"]
-        seconds = (end - start) * (1 + final_drift)
-        gyro_x = (times - start) / (end - start)
-        seed_offset, seed_drift, _ = candidates[0]
-        correction = np.abs((final_offset - seed_offset) + (final_drift - seed_drift) * np.array([start, end]))
-        sweep = .45 if max(correction) * (2 * (width - label_w)) / seconds < 2 else 0
+        final_offset, final_drift, final_score = t.candidates[-1]
+        seconds = (t.end - t.start) * (1 + final_drift)
+        gyro_x = (t.times - t.start) / (t.end - t.start)
+        seed_offset, seed_drift, _ = t.candidates[0]
+        correction = np.abs((final_offset - seed_offset) + (final_drift - seed_drift) * np.array([t.start, t.end]))
+        # A correction smaller than two dots cannot be seen: show the scores around the clock first.
+        scores = self.shift_scores(t)
+        sweep = .45 if scores and max(correction) * (2 * (width - label_w)) / seconds < 2 else 0
         curve = None
         if progress < sweep and height >= 4:
-            i = int(progress / sweep * (len(self.curve) - 1))
-            shift, score = self.curve[i]
+            i = int(progress / sweep * (len(scores[0]) - 1))
+            shift, score = scores[0][i], scores[1][i]
             offset, drift = final_offset + shift, final_drift
             status = f"Verification sweep  {shift * 1000:+.0f} ms  ·  Score {score:.3f}"
-            curve = self.shift_curve(width, i)
+            curve = self.shift_curve(width, *scores, i)
         else:
             fraction = np.clip((progress - sweep) / (1 - REFINE_HOLD - sweep), 0, 1)
-            i = min(len(candidates) - 1, int(fraction * len(candidates)))
-            offset, drift, score = candidates[i]
-            if i == len(candidates) - 1:
-                offset, drift = final_offset, final_drift
-            status = f"Offset {offset:+.3f} s   Drift {drift * 1000:+.2f} ms/s   Score {score:.3f}"
-        x = gyro_x + ((offset - final_offset) + (drift - final_drift) * times) / seconds
-        video, gyro, correlation = self.refine_values(x, gyro_x)
-        labels = legend(("Video", AMBER), ("Gyro", BLUE), ("Overlap", OSD_WHITE)).append("   " + status)
-        window = f"   {duration(start)}–{duration(end)} video time"
+            offset, drift, score = t.candidates[min(len(t.candidates) - 1, int(fraction * len(t.candidates)))]
+            status = f"Offset {offset:+.3f} s  Drift {drift * 1000:+.2f} ms/s  Score {score:.3f}"
+        x = gyro_x + ((offset - final_offset) + (drift - final_drift) * t.times) / seconds
+        video, gyro, correlation = self.refine_values(t, x, gyro_x)
+        names = ("Video", AMBER), ("Gyro", BLUE), ("Overlap", OSD_WHITE)
+        labels = legend(*names)
+        if len(labels) + len(status) + 2 > width:
+            labels = legend(*names[:2])  # the numbers matter more than the third color
+        labels.append("  " + status)
+        window = f"   {format_clock(round(t.start))}–{format_clock(round(t.end))} video time"
         if len(labels) + len(window) <= width:
             labels.append(window, MUTED)
         lines = axis_plot(height - bool(curve), width, x, video, label_w=label_w,
                           other_x=gyro_x, secondary=gyro, correlation=correlation)
         return [labels, *lines, *([] if curve is None else [curve])]
 
-    def refine_values(self, x, gyro_x):
-        image, gyro = (self.trace[key] for key in ("window_image", "window_gyro_final"))
+    @staticmethod
+    def refine_values(t, x, gyro_x):
         # Compare the drawn curves at common times, using the recorded gyro samples.
-        aligned = np.array([np.interp(x, gyro_x, axis, left=np.nan, right=np.nan) for axis in gyro])
-        covered = np.isfinite(image) & np.isfinite(aligned)
-        paired = np.where(covered, image, np.nan)
-        aligned = np.where(covered, aligned, np.nan)
-        image_z = self.normalise(paired)
-        gyro_z = self.normalise(aligned)
-        r = np.nansum(image_z * gyro_z, axis=1) / covered.sum(axis=1)
-        video = np.where((x >= 0) & (x <= 1), image_z * np.where(r < 0, -1, 1)[:, None], np.nan)
-        normal_gyro = (gyro - np.nanmean(aligned, axis=1, keepdims=True)) / np.maximum(
-            np.nanstd(aligned, axis=1, keepdims=True), 1e-12)
-        return video, normal_gyro, np.minimum(1, np.abs(r))
+        aligned = np.array([np.interp(x, gyro_x, axis, left=np.nan, right=np.nan) for axis in t.gyro])
+        covered = np.isfinite(t.image) & np.isfinite(aligned)
+        image = normalise(np.where(covered, t.image, np.nan))
+        mean, deviation = moments(aligned, covered)
+        r = np.nansum(image * np.where(covered, (aligned - mean) / deviation, np.nan), axis=1)
+        r /= np.maximum(covered.sum(axis=1), 1)
+        video = np.where((x >= 0) & (x <= 1), image * np.where(r < 0, -1, 1)[:, None], np.nan)
+        # The gyro curve stays put while the video slides over it.
+        return video, (t.gyro - mean) / deviation, np.minimum(1, np.abs(r))
 
-    def shift_curve(self, width, cursor):
-        shifts, scores = self.curve.T
+    @staticmethod
+    def shift_curve(width, shifts, scores, cursor):
         label = "Shift score  "
         width -= len(label)
         x = (shifts - shifts[0]) / (shifts[-1] - shifts[0]) * (width * 2 - 1)
@@ -437,11 +516,10 @@ class SyncScope(Static):
         marker[:, int(round(x[cursor]))] = True
         return Text(label, MUTED, end="").append_text(braille(dots, marker, MUTED, AMBER, AMBER)[0])
 
-    def verify(self, width, height, shown, flash_from, lock):
-        t = self.trace
-        windows = self.verify_windows
-        end = float(t["video_end"])
-        limit = float(t["verify_limit"]) * 1000
+    def verify(self, t, width, height, shown, flash_from, lock):
+        windows = t.windows  # in chronological order, as the verification went
+        end = t.video_end
+        limit = t.limit * 1000
         done = shown == len(windows)
         label_w = 20 if width >= len(windows) + 20 else 8
         no_peak = "too smooth to judge"
@@ -456,8 +534,9 @@ class SyncScope(Static):
             return np.rint(np.clip((60 - ms) / 120, 0, 1) * (h - 1)).astype(int)
 
         upper, zero, lower = residual_y(np.array([limit, 0, -limit]))
-        ws, we, residual, use = windows.T
-        columns = np.rint((ws + we) / 2 / end * (w - 1)).astype(int)
+        ws, we, residual = windows.T
+        use = np.abs(residual) <= t.limit
+        columns = np.clip(np.rint((ws + we) / 2 / end * (w - 1)).astype(int), 0, w - 1)
         if w >= len(windows):
             # Spread colliding windows by the nearest available columns in time order.
             order = np.arange(len(windows))
@@ -484,8 +563,12 @@ class SyncScope(Static):
             label = Text(name, MUTED, end="")
             rows.append(label.append_text(styled(row, colors[i])))
         no_peak_count = np.count_nonzero(~np.isfinite(residual))
-        summary = (f"{int(t['windows'])} windows agree · sd {float(t['sd']) * 1000:.1f} ms · {no_peak_count} {no_peak}"
-                   if done else f"{shown} / {len(windows)} windows checked")
+        if not done:
+            summary = f"{shown} / {len(windows)} windows checked"
+        else:
+            verdict = ("Verification failed" if t.sd is None else
+                       f"{t.agreeing} windows agree · sd {t.sd * 1000:.1f} ms")
+            summary = f"{verdict} · {no_peak_count} {no_peak}"
         rows.append(Text(summary, end=""))
         return rows
 
@@ -498,45 +581,54 @@ class SyncReplay(ModalScreen[None]):
         Binding("space", "pause", show=False), Binding("escape", "dismiss", show=False),
     ]
 
-    def __init__(self, trace, *, replay=False):
+    def __init__(self, record):
         super().__init__()
-        self.trace, self.replay = trace, replay
+        self.record = record
+        self.trace = record.trace  # a later render of the recording starts a new list
         self.scene, self.elapsed, self.paused = 0, 0.0, False
 
     def compose(self):
         with Vertical(id="replay-dialog"):
-            yield Static("SYNC REPLAY", classes="section")
-            yield SyncScope(self.trace, replay=self.replay, id="replay-scope")
+            yield Static(f"SYNC REPLAY · {self.record.display_name}", classes="section", markup=False)
+            yield SyncScope(self.record, id="replay-scope")
             yield Static(id="replay-controls")
 
     def on_mount(self):
-        self.clock = monotonic()
-        self.timer = self.set_interval(.1, self.tick)
+        self.clock = self.app.station.clock()
+        self.set_interval(.1, self.tick)
         self.controls()
-        self.paint()
+        self.call_after_refresh(self.paint)
 
-    def on_unmount(self):
-        self.timer.stop()
+    def scenes(self):
+        return [None] * bool(self.trace.samples) + [item for _, item in self.trace.later]
 
     def tick(self):
-        now = monotonic()
+        now = self.app.station.clock()
         if not self.paused and self.app.animation_level != "none":
             self.elapsed += now - self.clock
-            if self.elapsed >= SYNC_SCENE_SECONDS[self.scene] and self.scene < len(SCENES) - 1:
-                self.elapsed -= SYNC_SCENE_SECONDS[self.scene]
+            scenes = self.scenes()
+            seconds = SCENE_SECONDS[type(scenes[self.scene])]
+            if self.elapsed >= seconds and self.scene < len(scenes) - 1:
+                self.elapsed -= seconds
                 self.scene += 1
-            self.paint()
         self.clock = now
+        self.paint()
 
     def paint(self):
-        self.query_one(SyncScope).state(self.scene, self.elapsed / SYNC_SCENE_SECONDS[self.scene])
+        scenes = self.scenes()
+        item = scenes[self.scene]
+        last = self.record.trace is self.trace and self.scene == len(scenes) - 1
+        self.query_one(SyncScope).state(
+            item, self.elapsed / SCENE_SECONDS[type(item)], note="Replay",
+            error=self.record.sync_error if last else "")
 
     def controls(self):
         status = "Paused" if self.paused else "Playing"
-        self.query_one("#replay-controls", Static).update(f"←/→  Scene   Space  Pause/resume   Esc  Close   ·   {status}", layout=False)
+        self.query_one("#replay-controls", Static).update(
+            f"←/→  Scene   Space  Pause/resume   Esc  Close   ·   {status}", layout=False)
 
     def change(self, step):
-        self.scene = min(len(SCENES) - 1, max(0, self.scene + step))
+        self.scene = min(len(self.scenes()) - 1, max(0, self.scene + step))
         self.elapsed = 0
         self.paint()
 

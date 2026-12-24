@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from threading import Event
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -606,7 +607,7 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
             await until(pilot, lambda: app.linking and app.query_one_optional("#logs") is not None)
             await pilot.click("#logs", offset=(3, 1))
             await pilot.press("x", "u")
-            assert s.links.logs[0].clip == "PICT1.AVI"
+            assert s.links.logs[0].clips == {"PICT1.AVI"}
             await pilot.press("2", "1")
             rig.time += 1
             await pilot.press("g")
@@ -656,3 +657,144 @@ def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
             await until(pilot, lambda: app._exit)
 
     asyncio.run(drive())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
+    from test_sync_trace import Collect, one_flight
+
+    from fpv_uploader.sync import synchronize
+    from fpv_uploader.sync_trace import FlowSample, RefineTrace, SearchTrace, VerifyTrace
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.scope import SyncReplay, SyncScope
+
+    flight, flow = one_flight()
+    traced = Collect()
+    synchronize(flow, [[flight]], traced)
+    points = np.full((20, 2), 40, np.float32)
+    sample = FlowSample(np.tile(np.arange(120, dtype=np.uint8), (96, 1)), points, points + 3, np.ones(20, bool),
+                        (0.08, 0.72), 1.0, 1.0, 2.0, 0.5, np.linspace(0, 1, 30), np.ones((3, 30)))
+    entered, release = Event(), Event()
+
+    def render(cfg, item, digest, *, observer, **options):
+        observer.stage("OPTICAL FLOW")
+        observer.sync(sample)
+        observer.stage("SYNC LOCK")
+        for trace_item in traced.items:
+            observer.sync(trace_item)
+        observer.stage("FRAMES")
+        entered.set()
+        assert release.wait(TIMEOUT)
+        return rig.render(cfg, item, digest, observer=observer, **options)
+
+    monkeypatch.setattr(pipeline, "render_source", render)
+
+    async def drive():
+        s = rig.ready()
+        s.auto_render = False
+        s.start_import()
+        rig.pump()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await pilot.press("2")
+            app.begin_render([s.recordings[0]])
+            await until(pilot, lambda: entered.is_set() and len(app.query(SyncScope)) == 1
+                        and len(s.recordings[0].trace.later) == 3)
+            scope = app.query_one(SyncScope)
+            for kind, seconds in ((SearchTrace, 2.4), (RefineTrace, 3.8), (VerifyTrace, 2.8)):
+                await until(pilot, lambda: isinstance(scope.shown[0], kind))
+                assert scope.shown[2] == "Replay in slow motion"
+                rig.time += seconds
+            await until(pilot, lambda: scope.shown[1:3] == (1.0, ""))
+            assert s.recordings[0].status == "Rendering" and s.recordings[0].render.step.name == "FRAMES"
+            assert scope.strips
+            await pilot.press("v")
+            assert isinstance(app.screen, SyncReplay)
+            replay = app.screen.query_one(SyncScope)
+            await until(pilot, lambda: replay.strips and replay.shown[0] is None)
+            await pilot.press("right")
+            assert isinstance(replay.shown[0], SearchTrace)
+            await pilot.press("escape")
+            assert not isinstance(app.screen, SyncReplay)
+            # Below the minimum size the scope gives its room up, and the checklist stays.
+            await pilot.resize_terminal(80, 16)
+            await until(pilot, lambda: not app.query_one(SyncScope).strips)
+            assert app.query_one("#pipeline").region.height
+            release.set()
+            # Watching the replay did not cancel the move to Publish.
+            await until(pilot, lambda: app.query_one_optional("#publish-layout") is not None)
+            assert app.stage == 3 and app.publish_record.status == "Rendered" and not app.query(SyncScope)
+
+    asyncio.run(drive())
+
+
+def test_only_the_latest_traces_stay_in_memory(rig):
+    from fpv_uploader.tui.model import Recording, Status
+
+    records = [Recording(str(i), Status.READY) for i in range(7)]
+    for record in records:
+        rig.station._sync_item(record, object())
+    assert [bool(record.trace) for record in records] == [False, False, True, True, True, True, True]
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.widgets import Rows
+
+    rig.paths += [rig.clip("PICT2.AVI")]
+    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
+        [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
+    applied = []
+    monkeypatch.setattr(link, "apply_links", lambda cfg, folder, mapping: (
+        applied.append(mapping) or link.LinkResult([], cfg.done_dir, [])))
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await pilot.press("g")
+            await until(pilot, lambda: app.linking and app.query_one_optional("#logs") is not None)
+            assert s.links.logs[0].clips == set()  # one log and two clips: the user decides
+            await pilot.press("down", "b")
+            assert s.links.logs[0].clips == {"PICT1.AVI", "PICT2.AVI"}
+            assert str(app.query_one("#logs", Rows).get_row_at(1)[3]) == "1+2"
+            rig.time += 1
+            await pilot.press("g")
+            await until(pilot, lambda: bool(applied) and not app.linking)
+            assert applied == [[("PICT1.AVI", [1]), ("PICT2.AVI", [1])]]
+
+    asyncio.run(drive())
+
+
+def test_link_assignments_cycle_through_every_choice():
+    from fpv_uploader.tui.model import ALL_CLIPS, Clip, Links, Log
+
+    links = Links(Path("flight"), [Clip(Path("A.AVI"), 0), Clip(Path("B.AVI"), 0)], [Log(1, 1, 20, "70%")])
+    seen = []
+    for _ in range(4):
+        links.assign("1", None)
+        seen.append(set(links.logs[0].clips))
+    assert seen == [{"A.AVI"}, {"B.AVI"}, {"A.AVI", "B.AVI"}, set()]
+    links.assign("boot-1", ALL_CLIPS)
+    assert links.mapping == [("A.AVI", [1]), ("B.AVI", [1])]
+    links.assign("1", 2)  # a digit means that clip only
+    assert links.mapping == [("A.AVI", []), ("B.AVI", [1])]
+    links.undo_assignment()
+    assert links.mapping == [("A.AVI", [1]), ("B.AVI", [1])]
+    links.assign("1", 0)
+    assert links.mapping == [("A.AVI", []), ("B.AVI", [])]
+
+
+def test_trace_thins_pictures_and_keeps_all_motion():
+    from fpv_uploader.sync_trace import FlowSample
+    from fpv_uploader.tui.model import KEPT_PICTURES, SyncTrace
+
+    trace = SyncTrace()
+    for i in range(180):
+        trace.add(FlowSample(*[None] * 5, float(i), 0.0, 0.0, 0.0, np.array([i]), np.zeros((3, 1))), 0.0)
+    trace.add(object(), 1.0)
+    assert len(trace.samples) == KEPT_PICTURES and [trace.samples[0].time, trace.samples[-1].time] == [0, 179]
+    assert len(trace.times) == 180 and trace.rates.shape == (3, 180) and len(trace.later) == 1

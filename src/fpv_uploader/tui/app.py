@@ -22,7 +22,8 @@ from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT
 from ..console import format_clock
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
-from .model import PANELS, VISIBILITIES, Status, Templates, metadata_error
+from .model import ALL_CLIPS, PANELS, VISIBILITIES, Status, Templates, metadata_error
+from .scope import SyncReplay, SyncScope
 from .station import EVENT_LIMIT, Station
 from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SURFACE,
                       Checkbox, Readout, Rows, Thumbnail, checked, timeline)
@@ -67,6 +68,10 @@ def button(text, id, **kwargs):
 
 def secondary(text, id):
     return button(text, id, classes="secondary")
+
+
+def watch_buttons(record):
+    return [button("v  Watch sync", "watch-sync")] if record.trace else []
 
 
 def split(left, right, id=None):
@@ -243,7 +248,8 @@ class FpvUploaderApp(App[None]):
         *(Binding(key, f"context('{action}')", label) for key, label, action in (
             ("space", "Toggle", "toggle"), ("a", "All", "all"), ("k", "Link logs", "link"),
             ("r", "Reroll", "reroll"), ("x", "Unassign", "unassign"), ("u", "Undo", "undo"),
-            ("o", "Open", "open"), ("t", "Templates", "templates"),
+            ("b", "All clips", "every"),
+            ("o", "Open", "open"), ("t", "Templates", "templates"), ("v", "Watch sync", "watch"),
         )),
     ]
 
@@ -376,12 +382,14 @@ class FpvUploaderApp(App[None]):
                 return (2, "link", id(s.links), s.link_error, "link" in s.working)
             r = self.render_record
             return (2, tuple((record.name, record.status) for record in s.recordings), r.name if r else None,
-                    bool(r and r.source and r.source.logs), r.sync_failed if r else False, self.size.width)
+                    bool(r and r.source and r.source.logs), r.sync_failed if r else False, self.size.width,
+                    bool(r and r.trace))
         if self.stage == 3:
             r = self.publish_record
             return (3, tuple((record.name, record.status) for record in self.publish_records),
                     r.name if r else None, id(r.preview) if r else None, id(r.image) if r else None,
-                    s.authorized, s.playlist_label, s.youtube.detail, r.pending if r else None)
+                    s.authorized, s.playlist_label, s.youtube.detail, r.pending if r else None,
+                    bool(r and r.trace))
         cfg = s.cfg
         return (4, s.youtube.detail, tuple(s.playlists.items()), tuple(s.folders.items()), s.config_error,
                 (cfg.playlist_id, cfg.overlay_style, cfg.trim_idle, cfg.import_erase) if cfg else ())
@@ -592,14 +600,16 @@ class FpvUploaderApp(App[None]):
         elif r.status == Status.LINK:
             right += [line(r.name, classes="section"), button("Link logs", "link", classes="gap")]
         elif r.status == Status.RENDERING:
+            buttons = [secondary("Stop render", "stop-render"), *watch_buttons(r)]
             right += [line(r.name, classes="section"), line(id="pipeline"),
-                      button("Stop render", "stop-render", classes="gap")]
+                      Horizontal(*buttons, classes="buttons")]
         elif r.status == Status.FAILED:
             right += [line(r.name, classes="section"), line(id="pipeline")]
             if r.sync_failed:
                 if s.can_link(r):
                     right.append(button("Link logs", "link", classes="gap"))
                 right.append(button("Render without telemetry", "plain"))
+            right += watch_buttons(r)
         elif r.render_done:
             right += [line("RENDER REPORT", classes="section"), line(r.name, classes="muted")]
             if r.sidecar:
@@ -607,6 +617,7 @@ class FpvUploaderApp(App[None]):
                           line("\n".join(f"{track.title} — {track.artist}" for track in r.sidecar.tracks))]
                 if r.status == Status.RENDERED:
                     right.append(button("Reroll soundtrack (render again)", "reroll", classes="gap"))
+            right += watch_buttons(r)
             if r.render:
                 right.append(line(id="pipeline", classes="gap"))
         else:
@@ -616,6 +627,8 @@ class FpvUploaderApp(App[None]):
                           Checkbox("Trim idle phases", s.trim_for(r), id="trim", compact=True)]
             right += [line("SOUNDTRACK", classes="section gap"), line("Picked during render.", classes="muted")]
         body = [split(left, right, id="render-layout")] if left else right
+        if self.shows_scope(r):
+            body.append(SyncScope(r, id="sync-scope"))
         if r and r.sidecar and r.sidecar.timeline:
             body.append(line(id="timeline"))
         narrow_idle = not r or r.status in (Status.READY, Status.QUEUED, Status.LINK, Status.PROBLEM)
@@ -630,10 +643,14 @@ class FpvUploaderApp(App[None]):
         for boot, logs in groupby(links.logs, key=lambda log: log.boot):
             rows.append((f"boot-{boot}", (Text(f"BOOT {boot}", "bold"), "", "", "")))
             for log in logs:
+                linked = [(i, name) for i, name in enumerate(names) if name in log.clips]
                 tag = Text("Unassigned", MUTED)
-                if log.clip:
-                    i = names.index(log.clip)
-                    tag = Text(f"{i + 1}  {log.clip}", CLIP_COLORS[i % len(CLIP_COLORS)])
+                if len(linked) == 1:
+                    i, name = linked[0]
+                    tag = Text(f"{i + 1}  {name}", CLIP_COLORS[i % len(CLIP_COLORS)])
+                elif linked:
+                    # Numbers only: the names are listed beside the table.
+                    tag = Text("+").join(Text(str(i + 1), CLIP_COLORS[i % len(CLIP_COLORS)]) for i, _ in linked)
                 rows.append((str(log.number), (str(log.number), duration(log.seconds), log.throttle, tag)))
         return rows
 
@@ -644,7 +661,7 @@ class FpvUploaderApp(App[None]):
             for i, clip in enumerate(s.links.clips):
                 left.append(line(Text(f"{i + 1}  {clip.name}  {duration(clip.seconds)}", CLIP_COLORS[i % len(CLIP_COLORS)])))
             left.append(line("Click or Space cycles. Digits assign the highlighted log or boot. "
-                             "X unassigns. U undoes the last change.", classes="muted gap"))
+                             "B gives it to all clips. X unassigns. U undoes the last change.", classes="muted gap"))
             if len(s.links.clips) > 9:
                 left.append(line("Cycle with Space or click to reach clips after 9.", classes="muted"))
         if s.link_error:
@@ -668,6 +685,7 @@ class FpvUploaderApp(App[None]):
             rows.extend((r.name, (r.display_name, f"Live #{r.number}" if live else r.status)) for r in records)
         left = [line("READY TO PUBLISH", classes="section"),
                 Rows(("Recording", "Status"), rows, id="publish-list", widths=(15, 12))]
+        left += watch_buttons(r)
         if r.status == Status.PUBLISHED:
             right = [Readout("LIVE", GREEN), line(s.text(r, True)), line(r.link, classes="gap"),
                      Horizontal(secondary("Copy link", "copy"), button("Open", "open"), classes="chips")]
@@ -759,6 +777,8 @@ class FpvUploaderApp(App[None]):
                 self.paint_rows("recordings", [cells for _, cells in self.render_rows(table.headings)])
             if self.query_one_optional("#pipeline"):
                 self.paint_pipeline(r.render)
+            if scope := self.query_one_optional(SyncScope):
+                self.paint_scope(scope, r)
             if ruler := self.query_one_optional("#timeline"):
                 if ruler.size.width:
                     self.set_text("timeline", timeline(r.sidecar, ruler.size.width))
@@ -788,6 +808,13 @@ class FpvUploaderApp(App[None]):
                 button.disabled = "music" in s.working
             if button := self.query_one_optional("#authorize", Button):
                 button.disabled = "account" in s.working
+
+    @staticmethod
+    def shows_scope(record):
+        return bool(record and record.trace and (record.status == Status.RENDERING or record.sync_error))
+
+    def paint_scope(self, scope, record):
+        scope.play(self.station.clock(), error=record.sync_error, synced=not record.sync_running)
 
     def paint_import(self, job):
         s = self.station
@@ -915,7 +942,8 @@ class FpvUploaderApp(App[None]):
         if self.stage == 1 and not s.import_job and s.clips:
             actions.update(space=("Toggle", "toggle"), a=("Select all", "all"))
         if self.stage == 2 and self.linking and s.links and "link" not in s.working:
-            actions.update(space=("Cycle assignment", "toggle"), x=("Unassign", "unassign"), u=("Undo", "undo"))
+            actions.update(space=("Cycle assignment", "toggle"), b=("All clips", "every"),
+                           x=("Unassign", "unassign"), u=("Undo", "undo"))
         if self.stage == 2 and r and not self.linking:
             if r.status == Status.READY:
                 actions["space"] = ("Toggle", "toggle")
@@ -923,11 +951,25 @@ class FpvUploaderApp(App[None]):
                 actions["k"] = ("Link logs", "link")
             if r.status == Status.RENDERED:
                 actions["r"] = ("Reroll soundtrack", "reroll")
+        if self.watched_record is not None:
+            actions["v"] = ("Watch sync", "watch")
         if self.stage in (3, 4) and s.cfg and not s.config_error:
             actions["t"] = ("Templates", "templates")
         if self.stage == 4 or (self.stage == 3 and self.publish_record and self.publish_record.link):
             actions["o"] = ("Open", "open")
         return actions
+
+    @property
+    def watched_record(self):
+        """The recording on screen, if its sync trace is still in memory."""
+        record = (self.render_record if self.stage == 2 and not self.linking else
+                  self.publish_record if self.stage == 3 else None)
+        return record if record and record.trace else None
+
+    def watch_sync(self):
+        # The replay leaves the flow as it is: Publish opens once it closes, if the render has finished.
+        if record := self.watched_record:
+            self.push_screen(SyncReplay(record))
 
     def check_action(self, action, parameters):
         if isinstance(self.screen, ModalScreen):
@@ -1035,10 +1077,14 @@ class FpvUploaderApp(App[None]):
                 clip.selected = selected
         elif action == "link":
             await self.open_links()
+        elif action == "watch":
+            self.watch_sync()
         elif action == "reroll":
             self.push_screen(Confirm("REROLL SOUNDTRACK", "Render this recording again to pick its soundtrack?",
                                      "Render again", focus_cancel=True),
                              lambda yes: self.begin_render([self.render_record]) if yes else None)
+        elif action == "every":
+            await self.assign_logs(ALL_CLIPS)
         elif action == "unassign":
             await self.assign_logs(0)
         elif action == "undo" and s.links:
@@ -1105,7 +1151,7 @@ class FpvUploaderApp(App[None]):
         self.push_screen(Confirm("GROUND STATION KEYS",
                                  "1–4  Switch stages\nG  GO for this stage\nL  Open or close the job log\n"
                                  "Tab / Shift+Tab  Move focus\nArrows  Move through rows or choices\n"
-                                 "Space  Toggle a row\nEsc  Leave a field, go back or stop the current job\n"
+                                 "Space  Toggle a row\nV  Watch the sync of a render\nB  Give a log to all clips\nEsc  Leave a field, go back or stop the current job\n"
                                  "Ctrl+P  Commands\nCtrl+Q  Quit", cancel=False))
 
     def action_quit(self):
@@ -1210,6 +1256,8 @@ class FpvUploaderApp(App[None]):
             await self.action_go()
         elif name in ("templates", "link", "open", "reroll"):
             await self.action_context(name)
+        elif name == "watch-sync":
+            self.watch_sync()
         elif name == "authorize":
             self.sign_in()
         elif name == "add-music":

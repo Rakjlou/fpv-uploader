@@ -56,11 +56,15 @@ station, eject it in the operating system. You can cancel before erasing starts.
 
 If a folder contains several clips and a blackbox dump, open **Link logs**. Select a log or a
 power-cycle row and press the number of the clip. Click or press **Space** to cycle through clips.
+If one flight is split into two clips, press **B** to give its log to all clips.
 Use **X** to unassign logs and **U** to undo. Confirm the names of clips that will have no logs.
 
 Choose OSD or Classic telemetry panels and select whether to trim idle phases. Choose **Off**
 for a render without telemetry. The report shows the soundtrack. **Reroll soundtrack** renders the
 recording again. To stop a render, press **Escape** or select **Stop render**.
+
+During a telemetry render, the view shows how the video is synchronized with the gyro of this flight.
+Press **V** or select **Watch sync** to see it again, until you close the station (last five recordings).
 
 ### Publish
 

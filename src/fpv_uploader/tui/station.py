@@ -29,12 +29,13 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
-from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Recording, Status, Templates
+from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Recording, Status, SyncTrace, Templates
 
 POLL_SECONDS = 1
 PORT_RETRY_SECONDS = 4
 PROGRESS_INTERVAL = 0.1
 EVENT_LIMIT = 2000
+TRACE_LIMIT = 5  # recordings that keep their sync trace in memory
 
 
 class Stopped(FpvError):
@@ -115,6 +116,7 @@ class Station:
         self._card_scan = None
         self._image_cache = {}
         self._render_queue = deque()
+        self._traced = []
         self._linking = self._previewing = None
         self._auto_folders = set()
         self._settings = {}
@@ -588,10 +590,11 @@ class Station:
         cfg = replace(self.cfg, overlay_style=PANELS[self.panels_for(record)], trim_idle=self.trim_for(record))
         source = record.source if cfg.overlay_style != "off" else replace(record.source, logs=[])
         job = record.render = Job()
+        record.trace = SyncTrace()
         record.status = Status.RENDERING
         job.begin("PREPARE")
         available = [r.source for r in self.recordings if r.source]
-        observer = StationObserver(self, job)
+        observer = StationObserver(self, job, record)
 
         def work():
             binaries = media.resolve_binaries(cfg)
@@ -610,6 +613,7 @@ class Station:
         def finished(result, error):
             job.done, job.error = True, _error_text(error)
             record.sync_failed = isinstance(error, SyncError)
+            record.trace.thin()  # a render that failed during optical flow ends the stage too
             record.status = Status.FAILED if error else Status.RENDERED
             if not error:
                 record.sidecar, record.thumbnail_index = result
@@ -622,6 +626,15 @@ class Station:
         self.add_event(message)
         if job.step and (result := message.strip()):
             job.step.result = result
+
+    def _sync_item(self, record, item):
+        if not record.trace:
+            traced = [r for r in self._traced if r is not record and r.trace]
+            traced.append(record)
+            for old in traced[:-TRACE_LIMIT]:
+                old.trace = SyncTrace()
+            self._traced = traced[-TRACE_LIMIT:]
+        record.trace.add(item, self.clock())
 
     def can_link(self, record):
         return bool(record and not self.conflict(record) and not self.config_error and "link" not in self.working
@@ -899,8 +912,12 @@ class Station:
 class StationObserver(JobObserver):
     """Send updates in stage order, leaving all job state on the UI thread."""
 
-    def __init__(self, station, job):
-        self.station, self.job = station, job
+    def __init__(self, station, job, record=None):
+        self.station, self.job, self.record = station, job, record
+        self.wants_sync = record is not None
+
+    def sync(self, item):
+        self.station._events.put((self.station._sync_item, (self.record, item)))
 
     def stage(self, name):
         self.station._events.put((self.job.begin, (name,)))

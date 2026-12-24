@@ -5,6 +5,7 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Event
 
+import numpy as np
 from PIL.Image import Image
 
 from ..config import validate_metadata
@@ -14,9 +15,13 @@ from ..pipeline import PublishPreview
 from ..render_sidecar import RenderSidecar
 from ..sources import Source
 from ..state import VideoRecord
+from ..sync_trace import FlowSample
 
 PANELS = {"OSD": "osd", "Classic": "current", "Off": "off"}
 VISIBILITIES = ("Public", "Unlisted", "Private")
+SYNC_STAGES = ("OPTICAL FLOW", "SYNC LOCK")
+KEPT_PICTURES = 60  # flow samples that keep their frame once optical flow is over
+ALL_CLIPS = -1      # assignment of a log to every clip
 
 
 def metadata_error(title=None, description=None):
@@ -139,6 +144,35 @@ class Status(StrEnum):
 
 
 @dataclass
+class SyncTrace:
+    """The sync_trace items of one render, in memory only."""
+
+    samples: list = field(default_factory=list)  # flow samples, for their pictures
+    later: list = field(default_factory=list)    # (arrival time, item) of the scenes after optical flow
+    times: np.ndarray = field(default_factory=lambda: np.empty(0))       # motion of all flow samples
+    rates: np.ndarray = field(default_factory=lambda: np.empty((3, 0)))
+
+    def __bool__(self):
+        return bool(self.samples or self.later)
+
+    def add(self, item, now):
+        if isinstance(item, FlowSample):
+            self.samples.append(item)
+            self.times = np.concatenate((self.times, item.times))
+            self.rates = np.concatenate((self.rates, item.rates), axis=1)
+            return
+        if not self.later:
+            self.thin()
+        self.later.append((now, item))  # the arrival time paces the replay
+
+    def thin(self):
+        """Keep evenly spaced pictures. The motion of the others stays in `times` and `rates`."""
+        if len(self.samples) > KEPT_PICTURES:
+            kept = np.linspace(0, len(self.samples) - 1, KEPT_PICTURES).round().astype(int)
+            self.samples = [self.samples[i] for i in kept]
+
+
+@dataclass
 class Recording:
     name: str
     status: Status
@@ -162,12 +196,22 @@ class Recording:
     render: Job | None = None
     publish: Job | None = None
     sync_failed: bool = False
+    trace: SyncTrace = field(default_factory=SyncTrace)  # of the last render
 
     @property
     def display_name(self):
         if self.clip:
             return self.clip.name
         return Path(self.record.source if self.record else self.name).name
+
+    @property
+    def sync_running(self):
+        return bool(self.status == Status.RENDERING and self.render.step
+                    and self.render.step.name in SYNC_STAGES)
+
+    @property
+    def sync_error(self):
+        return self.render.error if self.status == Status.FAILED and self.sync_failed and self.render else ""
 
     @property
     def render_done(self):
@@ -192,7 +236,7 @@ class Log:
     boot: int
     seconds: float
     throttle: str
-    clip: str = ""
+    clips: set[str] = field(default_factory=set)  # empty while unassigned
 
 
 @dataclass
@@ -200,28 +244,37 @@ class Links:
     folder: Path
     clips: list[Clip]
     logs: list[Log]
-    undo: list[list[str]] = field(default_factory=list)
+    undo: list[list[set[str]]] = field(default_factory=list)
 
     @property
     def mapping(self):
-        return [(clip.name, [log.number for log in self.logs if log.clip == clip.name]) for clip in self.clips]
+        return [(clip.name, [log.number for log in self.logs if clip.name in log.clips]) for clip in self.clips]
 
     def assign(self, key, digit):
+        """Assign a log or boot: a clip number, 0 for none, ALL_CLIPS, or None for the next of these."""
         logs = [log for log in self.logs if key in (str(log.number), f"boot-{log.boot}")]
         if not logs:
             return
-        names = ["", *(clip.name for clip in self.clips)]
+        every = {clip.name for clip in self.clips}
+        choices = [set(), *({clip.name} for clip in self.clips)]
+        if every not in choices:
+            choices.append(every)
         if digit is None:
-            digit = (names.index(logs[0].clip) + 1) % len(names)
-        if digit < len(names):
-            self.undo.append([log.clip for log in self.logs])
-            for log in logs:
-                log.clip = names[digit]
+            chosen = choices[(choices.index(logs[0].clips) + 1) % len(choices)]
+        elif digit == ALL_CLIPS:
+            chosen = every
+        elif digit <= len(self.clips):
+            chosen = choices[digit]
+        else:
+            return
+        self.undo.append([log.clips for log in self.logs])
+        for log in logs:
+            log.clips = set(chosen)
 
     def undo_assignment(self):
         if self.undo:
-            for log, name in zip(self.logs, self.undo.pop()):
-                log.clip = name
+            for log, clips in zip(self.logs, self.undo.pop()):
+                log.clips = clips
 
 
 @dataclass(frozen=True)

@@ -1,16 +1,20 @@
-"""Capture six review screens from an in-memory station."""
+"""Capture seven review screens from an in-memory station."""
 
 import argparse
 import asyncio
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from fpv_uploader.config import Config
+from fpv_uploader.console import JobObserver
+from fpv_uploader.flightdata import Flight
 from fpv_uploader.importer import Device as ImportDevice, Phase
 from fpv_uploader.pipeline import PublishPreview
 from fpv_uploader.render_sidecar import RenderSidecar, RenderTrack
 from fpv_uploader.sources import Source
+from fpv_uploader.sync import synchronize
 from fpv_uploader.trim import Timeline
 from fpv_uploader.tui import FpvUploaderApp
 from fpv_uploader.tui.model import Clip, Device, ImportJob, Job, Lane, Links, Log, Recording, Status
@@ -18,6 +22,31 @@ from fpv_uploader.tui.station import Station
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXAMPLE = Path("FPV library")
+
+
+def synthetic_trace():
+    """Run the real sync on an invented flight whose image motion follows its gyro."""
+    rng = np.random.default_rng(7)
+    t = 20 + np.arange(0, 90, 1 / 800)
+    kernel = np.hanning(161)
+    gyro = np.stack([np.convolve(rng.normal(size=len(t)), kernel / kernel.sum(), "same")
+                     for _ in range(3)], 1) * 2000
+    times = np.arange(0, 80, 1 / 30)
+    mean = np.stack([np.interp(times + 22.4, t, axis) for axis in gyro.T], 1)
+    motion = -mean[:-1, ::-1] * np.diff(times)[:, None] * 0.7
+    motion += rng.normal(0, 0.15 * np.abs(motion) + 0.3)
+    flow = np.column_stack((times[:-1], times[1:], motion))
+
+    class Collect(JobObserver):
+        wants_sync = True
+        items = []
+        sync = items.append
+
+        def message(self, text):
+            pass
+
+    synchronize(flow, [[Flight(t, gyro, *[None] * 9)]], Collect())
+    return Collect.items
 
 
 class ScreenshotStation(Station):
@@ -61,10 +90,16 @@ class ScreenshotStation(Station):
     def show_links(self):
         folder = self.cfg.videos_dir / "flight_090"
         self.links = Links(folder, self.clips[:2], [
-            Log(1, 1, 32, "68%", "PICT0007.AVI"), Log(2, 1, 44, "90%", "PICT0007.AVI"),
+            Log(1, 1, 32, "68%", {"PICT0007.AVI"}), Log(2, 1, 44, "90%", {"PICT0007.AVI", "PICT0008.AVI"}),
             Log(3, 2, 28, "81%"), Log(4, 2, 55, "100%"),
         ])
         self.add_event("Link the blackbox logs to the videos.")
+
+    def show_scope(self):
+        self.show_render()
+        # The first scene after optical flow, with its final state on screen.
+        for item in synthetic_trace():
+            self._sync_item(self.recordings[0], item)
 
     def show_render(self, finished=False):
         folder = self.cfg.videos_dir / "flight_090"
@@ -99,7 +134,7 @@ class ScreenshotStation(Station):
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
-                        ("render", 2), ("publish", 3), ("setup", 4)):
+                        ("render", 2), ("scope", 2), ("publish", 3), ("setup", 4)):
         station = ScreenshotStation()
         app = FpvUploaderApp(station.config_path, station=station)
         app.animation_level = "none"
@@ -109,6 +144,8 @@ async def main(folder):
         elif name == "link":
             station.show_links()
             app.linking = True
+        elif name == "scope":
+            station.show_scope()
         elif name in ("render", "publish"):
             station.show_render(finished=name == "publish")
         async with app.run_test(size=(120, 36)) as pilot:
