@@ -1,7 +1,7 @@
-"""Display-ready flight data from the blackbox logs in a flight folder."""
+"""Convert blackbox logs to display-ready flights and group them by power cycle."""
 import hashlib
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -183,6 +183,18 @@ def _log_key(log: FlightLog) -> str:
     return digest.hexdigest()
 
 
+def group_cycles(flights: Iterable[Flight], *, allow_reset: bool) -> list[list[Flight]]:
+    """Group flights in the given order. A clock overlap marks a power cycle."""
+    cycles: list[list[Flight]] = [[]]
+    for flight in flights:
+        if cycles[-1] and flight.start <= cycles[-1][-1].end:
+            if not allow_reset:
+                raise FpvError("Overlapping blackbox clocks require a complete flash dump with a drone ID.")
+            cycles.append([])
+        cycles[-1].append(flight)
+    return cycles
+
+
 def load_cycles(paths: list[Path], out: Callable[[str], None] = print) -> list[list[Flight]]:
     """Keep flash order across clock resets. Separate exports may repeat part or all of a dump."""
     unique: dict[str, FlightLog] = {}
@@ -222,12 +234,4 @@ def load_cycles(paths: list[Path], out: Callable[[str], None] = print) -> list[l
     if any(positions[a] > positions[b] for order in orders for a, b in zip(order, order[1:])):
         raise FpvError("Cannot establish blackbox log order. Use the original complete flash dump.")
 
-    cycles: list[list[Flight]] = [[]]
-    for key in keys:
-        flight = to_flight(unique[key])
-        if cycles[-1] and flight.start <= cycles[-1][-1].end:
-            if complete is None or not all(devices):
-                raise FpvError("Overlapping blackbox clocks require a complete flash dump with a drone ID.")
-            cycles.append([])
-        cycles[-1].append(flight)
-    return cycles
+    return group_cycles((to_flight(unique[key]) for key in keys), allow_reset=complete is not None and all(devices))

@@ -96,6 +96,14 @@ def frames(n: int) -> list[dict]:
     return out
 
 
+def arming(start: int, device: str = "A") -> bytes:
+    frame = frames(1)[0]
+    header = (HEADER + f"H DeviceUID:{device}\n").encode()
+    return header + b"".join(
+        i_frame(dict(frame, it=k * 4, t=(start + k) * 1_000_000)) for k in range(2)
+    ) + b"E\xffEnd of log\x00\xff\xff"
+
+
 def build_log(n: int = 9) -> tuple[bytes, list[dict]]:
     # An I interval of 4 and a P interval of 2 give frames at iterations 0 (I), 2 (P), 4 (I), 6 (P), and so on
     fs = frames(n)
@@ -158,11 +166,6 @@ def test_split_and_deduplicate_files(tmp_path: Path) -> None:
 
 
 def test_power_cycles_use_dump_order_even_after_deduplication(tmp_path: Path) -> None:
-    def arming(start: int, device: str = "A") -> bytes:
-        header = (HEADER + f"H DeviceUID:{device}\n").encode()
-        frame = frames(1)[0]
-        return header + b"".join(i_frame(dict(frame, it=k * 4, t=start * 10**6 + k * 1000)) for k in range(2))
-
     a, b, dump = (tmp_path / name for name in ("a.bbl", "b.bbl", "all.bbl"))
     a.write_bytes(arming(20))
     b.write_bytes(arming(10))

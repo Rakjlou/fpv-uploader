@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -105,9 +106,11 @@ def write_json_atomic(path: Path, data: dict[str, object]) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def file_sha256(path: Path) -> str:
+def file_sha256(path: Path, *, check_cancelled: Callable[[], None] = lambda: None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
+        check_cancelled()
         while chunk := source.read(1024 * 1024):
+            check_cancelled()
             digest.update(chunk)
     return digest.hexdigest()

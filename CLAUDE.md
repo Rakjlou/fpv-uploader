@@ -16,6 +16,9 @@ uv run fpv-uploader render --state /tmp/state-test.json   # render to output/ wi
 uv run fpv-uploader publish               # publish finished renders and resume pending steps
 uv run fpv-uploader run                   # render as needed and publish
 uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
+uv run fpv-uploader import --no-blackbox  # import DVR videos without opening the drone
+uv run fpv-uploader link FOLDER           # list videos and number the usable blackbox logs
+uv run fpv-uploader link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
 uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-uploader auth                  # authorize YouTube access
 uv run fpv-uploader playlists             # list YouTube playlists
@@ -39,7 +42,7 @@ The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.
 - A lone video is a plain source.
 - A folder holding exactly one video plus `.bbl`/`.bfl` logs is a **flight folder**, which gets the telemetry overlay.
 - A folder of videos without logs is processed as plain videos.
-- Ambiguous folders (several videos with logs, or logs without a video) abort the run before any processing.
+- Ambiguous folders (several videos with logs, or logs without a video) abort the run before any processing. For several videos with logs, use `link` to make separate sources.
 
 The commands share `render_source` and `publish_source`. A render writes its JSON sidecar atomically after video verification. Reuse requires a matching source SHA-256, MOV size, and render settings. `render` skips reusable renders unless `--force` is set. Before each render, `render` and `run` take the highest soundtrack cursor from local state and the listed sources' sidecars. `publish` uploads ready renders. `run` renders as needed and publishes.
 
@@ -60,11 +63,15 @@ The commands share `render_source` and `publish_source`. A render writes its JSO
 - `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
 
 **`import` (`importer.py` + `msp.py`)**:
-1. Finds the flight controller over USB serial (MSP v2, VID 0483/PID 5740) and the DVR SD card (`DCIM/…/PICTxxxx.AVI`). `_removable_roots()` checks Windows drive letters or macOS `/Volumes`; `--sd` overrides it.
-2. Creates `videos/flight_<timestamp>/`.
-3. Downloads the blackbox flash and copies the video, checking each copy against its SHA-256.
-4. Only then deletes the video from the card and erases the flash, unless `--keep` is given.
-5. If anything fails before the wipe, it removes the incomplete folder so it cannot block the next `run`.
+1. Finds the DVR SD card (`DCIM/…/PICTxxxx.AVI`) and opens the flight controller over USB serial (MSP v2, VID 0483/PID 5740). `_removable_roots()` checks Windows drive letters or macOS `/Volumes`. Use `--sd` to specify the card or `--no-blackbox` to skip the drone.
+2. Checks free space for every video and the used flash, then makes a hidden temporary folder in `videos/`. If any name collides without regard to case, every video gets its SD card subfolder name as a prefix and numbers are added where needed to preserve order and uniqueness.
+3. Runs a worker for the card and, if the flash has logs, one for the drone. The card worker copies one video at a time and reads each copy back to check its SHA-256. The drone worker checks the flash size, re-reads both ends, and decodes the logs. The import console keeps both bars on one terminal line and prints percentage lines when redirected to the TUI.
+4. After every copy is verified, renames the temporary folder to `flight_<timestamp>/`, deletes the copied videos, and then erases the flash if it had logs. With `--keep`, it leaves the originals in place. On macOS, it ejects a mounted card after verification with `--keep` or after deletion otherwise. The drone port closes after all work on it ends.
+5. Before the first deletion, a transfer error or Ctrl+C cancels the workers. The importer joins them before removing any incomplete folder. If deletion fails, the verified copies stay in place and the flash keeps its logs.
+
+**`link` (`link.py`)**:
+- `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
+- `apply_links` validates the complete mapping and checks the target folders. It writes the selected raw log bytes in flash order, renames the videos into numbered folders, then archives the full dump in `done/<folder>/`. If a step fails, it reverses the moves. It removes the original folder only when it has no visible entries left.
 
 **YouTube (`youtube.py`)**: OAuth desktop flow using `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. On a `RefreshError` the tool reopens the browser flow by itself. Tests mock the whole API: no test touches the network.
 

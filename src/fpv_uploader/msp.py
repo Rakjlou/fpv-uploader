@@ -3,6 +3,7 @@
 Commands from msp_protocol.h and msp.c (Betaflight 2026.6) include MSP_FC_VARIANT, MSP_FC_VERSION,
 MSP_DATAFLASH_SUMMARY, MSP_DATAFLASH_READ (uncompressed 4096-byte blocks), and MSP_DATAFLASH_ERASE.
 The flight controller stops responding for several seconds during an erase.
+Downloads can be cancelled between USB reads.
 """
 import struct
 import time
@@ -22,6 +23,10 @@ STM32_VCP = (0x0483, 0x5740)  # USB serial port on STM32 boards
 
 class MspError(FpvError):
     """Communication with the flight controller failed."""
+
+
+class MspDisconnected(MspError):
+    """The serial port is gone, so retrying is useless."""
 
 
 @dataclass
@@ -72,14 +77,20 @@ class Msp:
         self.close()
 
     def _read(self, n: int) -> bytes:
-        data = self.serial.read(n)
+        try:
+            data = self.serial.read(n)
+        except OSError as exc:  # SerialException is an OSError.
+            raise MspDisconnected(f"Lost the connection to the drone on {self.port}: {exc}") from exc
         if len(data) != n:
             raise MspError(f"No response from the drone on {self.port}.")
         return data
 
     def send(self, cmd: int, payload: bytes = b"") -> None:
         body = struct.pack("<BHH", 0, cmd, len(payload)) + payload
-        self.serial.write(b"$X<" + body + bytes([_crc8_dvb_s2(body)]))
+        try:
+            self.serial.write(b"$X<" + body + bytes([_crc8_dvb_s2(body)]))
+        except OSError as exc:
+            raise MspDisconnected(f"Lost the connection to the drone on {self.port}: {exc}") from exc
 
     def receive(self, cmd: int) -> bytes:
         for _ in range(10_000):
@@ -139,9 +150,12 @@ class Msp:
             if tick is not None:
                 tick(time.monotonic() - start)
             try:
-                self.serial.reset_input_buffer()
                 summary = self.flash_summary()
+            except MspDisconnected:
+                raise
             except MspError:
+                # Drop a partial or late reply before the next attempt.
+                self.serial.reset_input_buffer()
                 continue
             if summary.ready and summary.used == 0:
                 return

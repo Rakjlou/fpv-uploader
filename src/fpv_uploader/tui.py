@@ -39,10 +39,10 @@ TASKS = {
     "playlists": ("List playlists", ("playlists",)),
 }
 ERASE_WARNING = (
-    "The SD card video will be deleted and the drone's blackbox flash erased, "
-    "only after both copies are verified."
+    "The imported videos will be deleted from the SD card and the drone's blackbox flash erased "
+    "only after all copies are verified."
 )
-IMPORT_DONE = "Import done. You can unplug the drone and remove the SD card."
+IMPORT_DONE = "Import done. Check the log for SD card removal and linking instructions."
 OUTPUT_CHUNK_BYTES = 64 * 1024
 
 

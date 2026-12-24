@@ -1,10 +1,13 @@
-"""Console progress display for long operations."""
+"""Show render progress or coordinated progress for the two import devices."""
 import sys
 import time
 from collections.abc import Callable
+from threading import Lock
 
 ProgressFn = Callable[[int, int], None]
 BAR = 24
+IMPORT_BAR = 12
+REFRESH_SECONDS = 0.2
 
 
 def format_clock(seconds: int) -> str:
@@ -12,6 +15,11 @@ def format_clock(seconds: int) -> str:
     minutes, seconds = divmod(max(0, int(seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def _bar(frac: float, width: int) -> str:
+    filled = round(frac * width)
+    return "█" * filled + "░" * (width - filled) + f" {frac * 100:3.0f}%"
 
 
 def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
@@ -30,15 +38,13 @@ def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
         elapsed = now - start
         rate = done / elapsed if elapsed > 0 else 0.0
         if interactive:
-            if not finished and now - state["last"] < 0.2:
+            if not finished and now - state["last"] < REFRESH_SECONDS:
                 return
             state["last"] = now
-            filled = int(round(frac * BAR))
-            bar = "█" * filled + "░" * (BAR - filled)
             detail = f"{done}/{total} {unit}".rstrip() if unit else ""
             speed = f"{rate:.0f} {unit}/s" if unit and rate else ""
             eta = f"{format_clock(round((total - done) / rate))} remaining" if rate and not finished else format_clock(round(elapsed))
-            line = f"    {label:<14} {bar} {frac * 100:3.0f}%  {detail}  {speed}  {eta}"
+            line = f"    {label:<14} {_bar(frac, BAR)}  {detail}  {speed}  {eta}"
             stream.write("\r" + line.rstrip() + " " * 4)
             if finished:
                 stream.write("\n")
@@ -53,3 +59,58 @@ def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
             state["done"] = True
 
     return update
+
+
+class ImportConsole:
+    """Keep both devices on one terminal line and serialize messages and progress."""
+
+    def __init__(self, stream=None) -> None:
+        self.stream = stream or sys.stdout
+        self.interactive = self.stream.isatty()
+        self.lock = Lock()
+        self.bars: dict[str, str] = {}
+        self.width = 0
+
+    def message(self, message: str) -> None:
+        with self.lock:
+            if self.width:
+                self.stream.write("\r" + " " * self.width + "\r")
+                self.width = 0
+            print(message, file=self.stream, flush=True)
+
+    def progress(self, label: str, unit: str = "") -> ProgressFn:
+        if not self.interactive:
+            update = progress(label, unit, self.stream)
+
+            def update_lines(done: int, total: int) -> None:
+                with self.lock:
+                    update(done, total)
+
+            return update_lines
+
+        start = time.monotonic()
+        last = float("-inf")
+
+        def update_bar(done: int, total: int) -> None:
+            nonlocal last
+            with self.lock:
+                now = time.monotonic()
+                finished = done >= total
+                if not finished and now - last < REFRESH_SECONDS:
+                    return
+                last = now
+                frac = min(1.0, done / total) if total else 1.0
+                elapsed = now - start
+                eta = f"{format_clock(round((total - done) * elapsed / done))} remaining" if done and not finished else format_clock(round(elapsed))
+                self.bars[label] = f"{label} {_bar(frac, IMPORT_BAR)}  {eta}"
+                line = "    " + "  |  ".join(self.bars.values())
+                self.stream.write("\r" + line.ljust(self.width))
+                self.width = len(line)
+                if finished:
+                    del self.bars[label]
+                    if not self.bars:
+                        self.stream.write("\n")
+                        self.width = 0
+                self.stream.flush()
+
+        return update_bar

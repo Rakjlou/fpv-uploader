@@ -3,7 +3,9 @@
 Decoding follows the betaflight/blackbox-tools reference decoder (parser.c, decoders.c) and the
 firmware writer (blackbox.c), covering the I, P, S, and E frames, predictors, and encodings Betaflight uses.
 The decoder rejects logs containing G or H (GPS) frames.
+Each log can also be read with its original bytes for splitting a flash dump.
 """
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -375,7 +377,8 @@ class _Decoder:
             return Event(kind, {}) if msg == b"End of log\x00" else None
         return None
 
-    def decode(self) -> FlightLog:
+    def decode(self, check_cancelled: Callable[[], None]) -> FlightLog:
+        check_cancelled()
         self.parse_headers()
         buf = self.buf
         end = len(buf)
@@ -397,6 +400,7 @@ class _Decoder:
 
         pos = self.pos
         while pos < end:
+            check_cancelled()
             marker = buf[pos]
             if marker not in FRAME_MARKERS:
                 valid = False
@@ -489,7 +493,7 @@ class _Decoder:
             main_names=list(i_def.names),
             main=np.array(main_rows, dtype=np.int64).reshape(-1, len(i_def.names)),
             slow_names=list(s_def.names),
-            slow=np.array(slow_rows, dtype=np.int64).reshape(-1, n_slow),
+            slow=np.array(slow_rows, dtype=np.int64).reshape(len(main_rows), n_slow),
             events=events,
             corrupt_frames=corrupt,
             ended_cleanly=ended,
@@ -497,12 +501,16 @@ class _Decoder:
         )
 
 
-def decode_log(chunk: bytes) -> FlightLog:
-    return _Decoder(chunk).decode()
+def decode_log(chunk: bytes, *, check_cancelled: Callable[[], None] = lambda: None) -> FlightLog:
+    try:
+        return _Decoder(chunk).decode(check_cancelled)
+    except (ValueError, IndexError) as exc:
+        raise BlackboxError(f"Invalid blackbox data: {exc}") from exc
 
 
-def decode_file(path: Path) -> list[FlightLog]:
-    """Decode all logs in a .bbl file. Skip logs with no main frames."""
+def read_logs(path: Path, *, check_cancelled: Callable[[], None] = lambda: None) -> Iterator[tuple[bytes, FlightLog]]:
+    """Read the exact bytes and decoded frames of each log in flash order."""
+    check_cancelled()
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -510,4 +518,10 @@ def decode_file(path: Path) -> list[FlightLog]:
     chunks = split_logs(data)
     if not chunks:
         raise BlackboxError(f"{path.name} contains no blackbox logs.")
-    return [log for log in map(decode_log, chunks) if len(log.main)]
+    for chunk in chunks:
+        yield chunk, decode_log(chunk, check_cancelled=check_cancelled)
+
+
+def decode_file(path: Path) -> list[FlightLog]:
+    """Decode all logs in a .bbl file. Skip logs with no main frames."""
+    return [log for _, log in read_logs(path) if len(log.main)]

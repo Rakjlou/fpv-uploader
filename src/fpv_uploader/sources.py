@@ -1,4 +1,4 @@
-"""Find standalone videos and flight folders (one video and its blackbox logs) in the videos directory."""
+"""Find videos and flight folders. Require explicit links for folders with several videos and logs."""
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -7,6 +7,7 @@ from .errors import FpvError
 from .media import is_hidden, natural_key
 
 BLACKBOX_EXTENSIONS = (".bbl", ".bfl")
+BLACKBOX_NAME = "blackbox.bbl"
 
 
 @dataclass
@@ -31,9 +32,30 @@ def output_name(relative: str) -> str:
     return path.stem if path.parent == Path(".") else f"{path.parent.name}_{path.stem}"
 
 
+def video_extensions(cfg: Config) -> set[str]:
+    return {extension.casefold() for extension in cfg.video_extensions}
+
+
+def require_new(path: Path) -> None:
+    # POSIX rename can replace an existing target, including a dangling symlink.
+    if path.exists(follow_symlinks=False):
+        raise FpvError(f"Target already exists: {path}")
+
+
+def flight_files(folder: Path, extensions: set[str]) -> tuple[list[Path], list[Path], bool]:
+    """List visible videos and logs in natural order, and report any subfolders."""
+    try:
+        children = sorted((p for p in folder.iterdir() if not is_hidden(p)), key=lambda p: natural_key(p.name))
+    except OSError as exc:
+        raise FpvError(f"Cannot read folder {folder}: {exc}") from exc
+    videos = [p for p in children if p.suffix.casefold() in extensions and p.is_file()]
+    logs = [p for p in children if p.suffix.casefold() in BLACKBOX_EXTENSIONS and p.is_file()]
+    return videos, logs, any(p.is_dir() for p in children)
+
+
 def discover(cfg: Config) -> tuple[list[Source], list[str]]:
     """List the sources to process. Raise an error before any processing if a folder is invalid."""
-    extensions = {extension.casefold() for extension in cfg.video_extensions}
+    extensions = video_extensions(cfg)
     try:
         entries = sorted(cfg.videos_dir.iterdir(), key=lambda path: natural_key(path.name))
     except OSError as exc:
@@ -51,24 +73,18 @@ def discover(cfg: Config) -> tuple[list[Source], list[str]]:
             continue
         if not entry.is_dir():
             continue
-        try:
-            children = sorted((p for p in entry.iterdir() if not is_hidden(p)),
-                              key=lambda path: natural_key(path.name))
-        except OSError as exc:
-            raise FpvError(f"Cannot read folder {entry}: {exc}") from exc
-        videos = [p for p in children if p.is_file() and p.suffix.casefold() in extensions]
-        logs = [p for p in children if p.is_file() and p.suffix.casefold() in BLACKBOX_EXTENSIONS]
-        if any(p.is_dir() for p in children):
+        videos, logs, subfolders = flight_files(entry, extensions)
+        if subfolders:
             notes.append(f"{entry.name}: skipped subfolders")
         if logs and len(videos) == 1:
             sources.append(Source(videos[0], entry, logs))
         elif logs and not videos:
             errors.append(f"{entry.name} contains blackbox logs but no video.")
         elif logs:
-            errors.append(
-                f"{entry.name} contains {len(videos)} video(s) and blackbox logs. "
-                "A flight folder must contain exactly one video."
-            )
+            reason = f"The blackbox logs in {entry.name} must be linked to its videos. Run fpv-uploader link {entry.name}."
+            if len(logs) != 1:
+                reason += " Linking requires one complete blackbox dump."
+            errors.append(reason)
         elif videos:
             sources.extend(Source(video, entry) for video in videos)
         else:

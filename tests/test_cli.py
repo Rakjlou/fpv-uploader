@@ -7,11 +7,38 @@ import pytest
 
 from fpv_uploader.cli import main
 from fpv_uploader.config import Config
+from fpv_uploader.importer import ImportResult
 
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,render,publish,tracks,import,auth,playlists,tui}" in capsys.readouterr().out
+    assert "{run,render,publish,tracks,import,link,auth,playlists,tui}" in capsys.readouterr().out
+
+
+def test_import_accepts_no_blackbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "custom config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    card = tmp_path / "fake-card"
+
+    def run_import(cfg, *, keep, no_blackbox, card, port, out, progress):
+        assert keep and no_blackbox
+        assert card == tmp_path / "fake-card"
+        assert callable(out) and callable(progress)
+        return ImportResult(tmp_path / "flight", needs_link=False)
+
+    monkeypatch.setattr("fpv_uploader.importer.run_import", run_import)
+    assert main(["import", "--no-blackbox", "--keep", "--sd", str(card), "--config", str(config)]) == 0
+
+
+def test_import_prints_link_hint_with_custom_config(tmp_path, monkeypatch, capsys) -> None:
+    config = tmp_path / "custom config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    result = ImportResult(tmp_path / "flight", needs_link=True)
+    monkeypatch.setattr("fpv_uploader.importer.run_import", lambda *args, **kwargs: result)
+
+    assert main(["import", "--config", str(config)]) == 0
+    quoted = f'"{config}"' if sys.platform == "win32" else f"'{config}'"
+    assert f"fpv-uploader link flight --config {quoted}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("option", ["--unknown", "--dry-run"])

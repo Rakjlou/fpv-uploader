@@ -6,7 +6,7 @@ Turn FPV DVR recordings into YouTube videos, on Windows and macOS.
 
 ## What it does
 
-1. **Import.** Copy the video from the DVR SD card and the blackbox logs from the drone. Verify both copies. Then erase the originals.
+1. **Import.** Copy the videos from the DVR SD card and the blackbox logs from the drone at the same time. Verify all copies. Then erase the originals.
 2. **Render.** Replace the DVR audio with music. If the flight has blackbox logs, add telemetry panels around the video.
 3. **Publish.** Upload the video to YouTube, give it the next flight number and put it at the top of a playlist.
 
@@ -54,8 +54,8 @@ On macOS, the menu looks better in iTerm2 or Ghostty than in Terminal.app.
 
 | Menu | Item | Result |
 | --- | --- | --- |
-| Import | Import, keep originals | Creates `videos/flight_<timestamp>/` with the DVR video and the blackbox logs. Erases nothing. |
-| Import | Import and erase | Same, then erases the SD card video and the drone flash. Asks for confirmation. Erases only after it verifies the copies. |
+| Import | Import, keep originals | Creates `videos/flight_<timestamp>/` with all DVR videos and the blackbox logs. Erases nothing. |
+| Import | Import and erase | Copies and verifies the videos and logs, then deletes the copied videos and erases the flash if it has logs. Asks for confirmation. |
 | Publish | Render only (no upload) | Renders the videos from `videos/` to `output/`. Does not upload and does not move the sources. |
 | Publish | Publish unlisted | Renders, uploads as unlisted, adds to the playlist and moves the sources to `done/`. |
 | Publish | Publish public | Same, but uploads as public. Asks for confirmation. |
@@ -68,8 +68,9 @@ On macOS, the menu looks better in iTerm2 or Ghostty than in Terminal.app.
 1. Connect the drone by USB. Put the DVR SD card in the computer.
 2. Close Betaflight Configurator. Otherwise the serial port is busy.
 3. Open the menu. Make sure that **Drone** and **SD card** are detected. If not, press **R**.
-4. Select **Import › Import and erase**. Wait for the message *Import done*. You can then disconnect the drone and remove the card.
-5. Select **Publish now**, then **Publish public** or **Publish unlisted**.
+4. Select **Import › Import and erase**. Disconnect the drone when you see *Drone: safe to unplug*. Remove the card when you see *SD card: safe to remove*. If the tool tells you to eject the card, eject it in the operating system first.
+5. If the import has several videos and blackbox logs, use the [link command](#link-blackbox-logs-to-videos) before you publish.
+6. Select **Publish now**, then **Publish public** or **Publish unlisted**.
 
 The task screen shows the progress. A flight folder takes some minutes: the tool synchronizes the video, then renders each frame.
 
@@ -84,11 +85,28 @@ The tool processes the content of `videos/` in natural order: `PICT2.AVI` comes 
 | Content of `videos/` | Result |
 | --- | --- |
 | A video file | Music only. |
-| A folder with one video and `.bbl` or `.bfl` logs (a *flight folder*) | Music and telemetry overlay. The import creates these folders. |
+| A folder with one video and `.bbl` or `.bfl` logs (a *flight folder*) | Music and telemetry overlay. |
 | A folder with videos and no logs | Each video gets music only. |
-| A folder with logs and zero or more than one video | The tool stops before it processes anything. |
+| A folder with logs and several videos | The tool stops. Link the logs to the videos first. |
+| A folder with logs and no video | The tool stops before it processes anything. |
 
 After the upload, the tool moves each source (or the full flight folder) to `done/`.
+
+## Import from the SD card
+
+The tool checks that there is enough free space for all the videos and the used blackbox flash before copying. It puts the videos in one flight folder. If file names collide, the tool adds the SD card subfolder name to every video name to preserve the card's order.
+
+Use `fpv-uploader import --keep` to keep the originals. On macOS, the tool ejects a mounted card when it no longer needs it. With `--keep`, this can happen while the drone is still connected and the log download is in progress.
+
+Use `fpv-uploader import --no-blackbox` to import videos without the drone. Add `--keep` to keep the videos on the card.
+
+## Link blackbox logs to videos
+
+If a flight folder has several videos and one blackbox dump, specify which logs go with each video.
+
+1. Run `fpv-uploader link FOLDER`. Use a folder name from `videos/` or a path to the folder. The command lists video durations and numbers the usable logs in flash order. It shows each log's power cycle, duration, and maximum throttle when available.
+2. Run `fpv-uploader link FOLDER PICT0001=1-3 PICT0002=4,6 PICT0003=none` with your own video names and log numbers. Include every video. Use the full file name or omit the extension. Letter case does not matter. Use `none` for a video without logs. If the DVR splits a recording, you can use the same log number for more than one video.
+3. Check the result. The tool moves the videos to `videos/<folder>_1/`, `videos/<folder>_2/`, and so on, in video order. It writes the selected logs in flash order, moves the complete dump to `done/<folder>/`, and lists any logs that you did not assign.
 
 ## Telemetry overlay
 
@@ -189,6 +207,8 @@ Each menu item runs a command. You can run the same commands in a terminal with 
 | --- | --- |
 | `import --keep` | Import, keep originals |
 | `import` | Import and erase |
+| `import --no-blackbox` | Import the videos without the drone. |
+| `link FOLDER [VIDEO=LOGS ...]` | List or link the logs for a folder. |
 | `render` | Render missing videos without uploading. |
 | `publish` | Publish finished renders (command line only). |
 | `run --unlisted` | Publish unlisted. Render as needed. |
