@@ -138,8 +138,14 @@ def _extract_frames(ffmpeg: Path, source: Path, seconds: float, output_options: 
         raise FpvError(f"Cannot run ffmpeg ({ffmpeg}): {exc}") from exc
 
 
-def video_frame(ffmpeg: Path, ffprobe: Path, source: Path, duration: float | None = None) -> Image.Image:
-    """Decode the sharpest frame at or above median motion at its stored size."""
+def video_frame(
+    ffmpeg: Path, ffprobe: Path, source: Path, duration: float | None = None,
+    *, to_source: Callable[[float], float] | None = None,
+) -> Image.Image:
+    """Decode the sharpest frame at or above median motion at its stored size.
+
+    For a trimmed flight, duration is the output's and to_source maps its times to the source.
+    """
     if duration is None:
         duration = video_duration(ffprobe, source)
     timestamps = np.linspace(duration * FRAME_START_FRACTION, duration * FRAME_END_FRACTION, FRAME_CANDIDATES)
@@ -153,6 +159,8 @@ def video_frame(ffmpeg: Path, ffprobe: Path, source: Path, duration: float | Non
     ]
     candidates = []
     for seconds in timestamps:
+        if to_source is not None:
+            seconds = to_source(seconds)
         raw = _extract_frames(ffmpeg, source, seconds, analysis_options)
         if len(raw) < pair_bytes:
             continue  # A seek near the end can return fewer than two frames.
@@ -176,9 +184,10 @@ def video_frame(ffmpeg: Path, ffprobe: Path, source: Path, duration: float | Non
 
 
 def write(
-    ffmpeg: Path, ffprobe: Path, source: Path, number: int, cfg: Config, path: Path, duration: float | None = None
+    ffmpeg: Path, ffprobe: Path, source: Path, number: int, cfg: Config, path: Path, duration: float | None = None,
+    *, to_source: Callable[[float], float] | None = None,
 ) -> None:
-    frame = video_frame(ffmpeg, ffprobe, source, duration)
+    frame = video_frame(ffmpeg, ffprobe, source, duration, to_source=to_source)
     image = compose(frame, number, cfg)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

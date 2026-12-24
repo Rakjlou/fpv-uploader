@@ -19,6 +19,7 @@ def test_load_example(tmp_path: Path) -> None:
     assert cfg == load_config(defaults)
     assert cfg.crossfade_seconds == 5
     assert cfg.overlay_style == "osd"
+    assert cfg.trim_idle is True
     assert cfg.video_extensions == [".avi"]
     assert cfg.playlist_id is None
     assert cfg.thumbnail_title == "Tiny Whoop Sessions"
@@ -34,6 +35,12 @@ def test_current_overlay_style(tmp_path: Path) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("overlay_style: current", encoding="utf-8")
     assert load_config(path).overlay_style == "current"
+
+
+def test_trim_idle_can_be_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "custom.yaml"
+    path.write_text("trim_idle: false\n", encoding="utf-8")
+    assert load_config(path).trim_idle is False
 
 
 def test_missing_config(tmp_path: Path) -> None:
@@ -79,6 +86,7 @@ def test_config_paths_are_relative_to_the_config_directory(tmp_path: Path) -> No
         ("start_index", "0"),
         ("audio_mode", "shuffle"),
         ("overlay_style", "unknown"),
+        ("trim_idle", '"false"'),
         ("crossfade_seconds", "-0.1"),
         ("crossfade_seconds", "false"),
         ("fade_out_seconds", "-1"),

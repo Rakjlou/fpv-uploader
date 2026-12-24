@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,8 +15,10 @@ from PIL import Image
 from fpv_uploader import pipeline, thumbnail
 from fpv_uploader.config import Config
 from fpv_uploader.errors import FpvError
+from fpv_uploader.overlay import FPS
 from fpv_uploader.state import State, VideoRecord, file_sha256, load_state, save_state
 from fpv_uploader.tracks import Track
+from fpv_uploader.trim import Timeline
 from fpv_uploader.youtube import YouTubeClient
 
 
@@ -252,6 +255,7 @@ def test_legacy_record_already_in_playlist_resumes_with_thumbnail_only(
     assert client.events == [("thumbnail", record.youtube_id)]
     assert write_thumbnail.call_args.args[3] == record.index
     assert write_thumbnail.call_args.kwargs["duration"] is None
+    assert write_thumbnail.call_args.kwargs["to_source"] is None
     assert load_state(cfg.state_file).videos[digest] == replace(record, thumbnail_set=True)
     assert (cfg.done_dir / source.name).is_file()
     assert list(cfg.output_dir.iterdir()) == []
@@ -464,6 +468,30 @@ def test_flight_folders_are_processed_and_archived(
     assert (cfg.done_dir / "flight_b" / "PICT2.AVI").is_file()
     assert list(cfg.videos_dir.iterdir()) == []
     assert "[1/2] flight_a/PICT1.AVI (0:40) → Air75II - Flight #25" in messages
+
+
+def test_trimmed_flight_uses_output_duration_for_soundtrack_and_thumbnail(
+    cfg: Config, add_videos: Callable[..., None], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_videos("PICT1.AVI")
+    flight = cfg.videos_dir / "flight"
+    flight.mkdir()
+    (cfg.videos_dir / "PICT1.AVI").rename(flight / "PICT1.AVI")
+    (flight / "blackbox.bbl").touch()
+    timeline = Timeline(((FPS, 12 * FPS),), 40 * FPS, FPS)
+    overlay = SimpleNamespace(timeline=timeline)
+    monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args: (overlay, ""))
+    render = Mock(return_value=cfg.output_dir / "flight_PICT1.mov")
+    write = Mock()
+    monkeypatch.setattr(pipeline, "render_video", render)
+    monkeypatch.setattr(thumbnail, "write", write)
+
+    assert pipeline.run(cfg, dry_run=True, unlisted=False, state_path=None) == 0
+
+    assert len(render.call_args.args[3]) == 1
+    assert render.call_args.kwargs["overlay"] is overlay
+    assert write.call_args.kwargs["duration"] == timeline.duration
+    assert write.call_args.kwargs["to_source"] == timeline.to_source
 
 
 def test_finish_video_removes_folder_left_with_only_finder_metadata(tmp_path: Path) -> None:

@@ -98,6 +98,7 @@ def test_synchronize_across_reboots_and_disarmed_gaps() -> None:
     rng = np.random.default_rng(42)
     cycles = [[make_flight(10, 30, rng), make_flight(75, 12, rng)],
               [make_flight(10, 30, rng)], [make_flight(10, 30, rng)]]
+    cycles[0][-1].ended_cleanly = False
     boots = [-5.5, 85.5, 130.5]
     drifts = [0.002, -0.003, 0.001]
     rows = []
@@ -113,6 +114,7 @@ def test_synchronize_across_reboots_and_disarmed_gaps() -> None:
         for original in cycle:
             mapped = next(f for f in flights if f.gyro is original.gyro)
             assert clock.to_video(mapped.t) == pytest.approx(boot + original.t / (1 + drift), abs=0.012)
+            assert mapped.ended_cleanly is original.ended_cleanly
     chapters = build_chapters(flights, clock, 175, "Intro", str)
     assert [s for s, _ in chapters] == [0, 69, 95, 140]
     renderer = OverlayRenderer(flights, clock, 175, style="osd")

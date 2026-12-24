@@ -4,12 +4,15 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from .config import Config
 from .errors import FpvError
 from .media import count_video_packets, media_duration, probe
 from .tracks import Track
+
+if TYPE_CHECKING:
+    from .trim import Timeline
 
 # Ambient backdrop of the osd panels: the mirrored video edges, blurred, black and white and dark.
 AMBIENT_BLUR_PX = 28  # Gaussian sigma in output pixels.
@@ -38,6 +41,7 @@ class FrameSource(Protocol):
     size: tuple[int, int]        # full canvas
     video_box: tuple[int, int, int]  # x position, width, and height of the video on the canvas
     ambient: bool
+    timeline: "Timeline | None"
 
     def render(self, k: int) -> bytes: ...
 
@@ -103,7 +107,14 @@ def build_overlay_command(
     for path in track_paths:
         command.extend(["-i", str(path)])
     pipe_index = len(track_paths) + 1
-    scaled = f"[0:v]fps={frames.fps},scale={video_w}:{video_h}:flags=lanczos,setsar=1"
+    fps = frames.fps
+    timing = f"fps={fps}"
+    if frames.timeline is not None:
+        selection = "+".join(f"between(n,{a},{b - 1})" for a, b in frames.timeline.keep)
+        # Start at zero to match the overlay's source grid. Restore the frame rate
+        # after select, which clears it, before scaling or composing either panel style.
+        timing = f"fps=fps={fps}:start_time=0,select='{selection}',setpts=N/({fps}*TB),fps={fps}"
+    scaled = f"[0:v]{timing},scale={video_w}:{video_h}:flags=lanczos,setsar=1"
     if not frames.ambient:
         pixel_format = "rgb24"
         pipe_width = width
@@ -242,6 +253,9 @@ def render_video(
     )
     if not source_codec:
         raise RenderError(f"Cannot determine the codec of the first video stream in {source}.")
+
+    if overlay is not None and overlay.timeline is not None:
+        duration = overlay.timeline.duration
 
     output = cfg.output_dir / f"{name or source.stem}.mov"
     output_part = output.with_suffix(".mov.part")

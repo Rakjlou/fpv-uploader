@@ -5,7 +5,7 @@ import pytest
 
 from fpv_uploader.blackbox import BlackboxError, decode_file, decode_log, split_logs
 from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import load_cycles
+from fpv_uploader.flightdata import load_cycles, to_flight
 
 
 def uvb(value: int) -> bytes:
@@ -144,6 +144,7 @@ def test_power_cut_drops_incomplete_final_frame(erased_bytes: int) -> None:
     assert log.corrupt_frames == 0
     assert log.cut_tail
     assert not log.ended_cleanly
+    assert not to_flight(log).ended_cleanly
     np.testing.assert_array_equal(log.main, decode_log(data).main[:-1])
 
 

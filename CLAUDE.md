@@ -61,6 +61,7 @@ For each source, the pipeline does this:
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It removes duplicates and uses flash order to group armings by power cycle. Each cycle must independently match the full video in chronological order.
 - `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, then a refinement step, then checks 10 s windows. The thresholds are module constants. Any doubtful sync raises `SyncError`, and no video is produced: never relax this into a silent fallback.
+- `trim.py` uses synced throttle and motor RPM to cut idle footage by default. Its timeline maps source frames to the output for video, panels, chapters, and thumbnails.
 - `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
 
 **`import` (`importer.py` + `msp.py`)**:

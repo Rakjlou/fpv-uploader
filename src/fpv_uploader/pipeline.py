@@ -73,12 +73,13 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
 
 def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: float, cfg: Config,
                      out: Callable[[str], None], progress: ProgressFactory | None):
-    """Decode the logs, synchronize the video, and prepare the telemetry panels and chapters."""
+    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
     from .chapters import build_chapters, format_chapters
     from .flightdata import load_cycles
-    from .overlay import FPS, OverlayRenderer
+    from .overlay import FPS, OverlayRenderer, frame_count
     from .sync import compute_flow, synchronize, video_frame_times
+    from .trim import build_timeline
 
     out(f"  {len(source.logs)} blackbox log file(s)")
     cycles = load_cycles(source.logs, out=out)
@@ -92,10 +93,25 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     flow = compute_flow(ffmpeg, source.video, pts, progress("Optical flow", "frames") if progress else None)
     flights, clock = synchronize(flow, cycles, out)
 
-    renderer = OverlayRenderer(flights, clock, duration, style=cfg.overlay_style)
-    covered = renderer.covered_frames() / max(1, renderer.n_frames)
+    timeline = None
+    if cfg.trim_idle:
+        plan = build_timeline(flights, clock, frame_count(duration), FPS)
+        if plan is None:
+            out("    Warning: no flight detected, keeping the whole video")
+        elif plan.has_cuts:
+            timeline = plan
+            clock_at = lambda frames: format_clock(round(frames / FPS))  # noqa: E731
+            ranges = ", ".join(f"{clock_at(a)}-{clock_at(b)}" for a, b in plan.cuts)
+            out(f"    Trimmed {clock_at(plan.n_source - plan.n_output)} of {clock_at(plan.n_source)}: {ranges}")
+        else:
+            out("    No idle phase to trim")
+
+    renderer = OverlayRenderer(flights, clock, duration, style=cfg.overlay_style, timeline=timeline)
+    covered = renderer.covered_frames() / max(1, renderer.n_source)
     out(f"    Flight data covers {covered * 100:.0f}% of the video")
-    chapters = build_chapters(flights, clock, duration, cfg.chapter_intro, lambda k: render_chapter_title(cfg, k))
+    chapters = build_chapters(
+        flights, clock, duration, cfg.chapter_intro, lambda k: render_chapter_title(cfg, k), timeline=timeline,
+    )
     if chapters:
         out(f"  {len(chapters)} chapter(s)")
     else:
@@ -169,7 +185,8 @@ def run(
 
         label = f"[{number}/{len(videos)}] {item.relative}"
         record = state.videos.get(digest)
-        duration = None
+        output_duration = None
+        timeline = None
         if record is not None:
             rendered = cfg.output_dir / f"{output_name(record.source)}.mov"
             if record.thumbnail_set and record.playlist_item_id:
@@ -192,8 +209,11 @@ def run(
             if item.logs:
                 out(f"{timed_label}: flight folder")
                 overlay, chapters = _prepare_overlay(ffmpeg, ffprobe, item, duration, cfg, out, progress)
+                if overlay is not None:
+                    timeline = overlay.timeline
+            output_duration = timeline.duration if timeline is not None else duration
             selected, cursor = pick(
-                cfg.audio_mode, tracks, duration, cfg.crossfade_seconds, rng, state.audio_cursor
+                cfg.audio_mode, tracks, output_duration, cfg.crossfade_seconds, rng, state.audio_cursor
             )
             rendered = render_video(
                 ffmpeg, ffprobe, source, selected, cfg, overlay=overlay, name=item.output_name,
@@ -212,7 +232,8 @@ def run(
         if record is None or not record.thumbnail_set:
             from . import thumbnail
 
-            thumbnail.write(ffmpeg, ffprobe, source, index, cfg, thumbnail_path, duration=duration)
+            thumbnail.write(ffmpeg, ffprobe, source, index, cfg, thumbnail_path, duration=output_duration,
+                            to_source=timeline.to_source if timeline is not None else None)
 
         if record is None:
             if client is None:

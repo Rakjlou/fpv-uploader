@@ -1,7 +1,7 @@
 """Display-ready flight data from the blackbox logs in a flight folder."""
 import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +28,7 @@ class Flight:
     amps: np.ndarray | None           # (n,) current (A), smoothed
     volts: np.ndarray | None          # (n,) voltage (V), smoothed
     dbm: np.ndarray | None            # (n,) dBm
+    ended_cleanly: bool = True
 
     @property
     def start(self) -> float:
@@ -40,6 +41,21 @@ class Flight:
     @property
     def duration(self) -> float:
         return self.end - self.start
+
+    def samples_at(self, fc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the arming mask and nearest log sample for each covered time."""
+        inside = (fc >= self.start) & (fc <= self.end)
+        times = fc[inside]
+        right = np.searchsorted(self.t, times)
+        left = np.maximum(0, right - 1)
+        nearest = np.where(self.t[right] - times < times - self.t[left], right, left)
+        return inside, nearest
+
+
+def true_runs(mask: np.ndarray) -> Iterator[tuple[int, int]]:
+    """Return the start and exclusive end of each run of True values."""
+    splits = np.flatnonzero(np.diff(mask, prepend=False, append=False)).tolist()
+    yield from zip(splits[::2], splits[1::2])
 
 
 def _bezier(x: float, p0x: float, p1x: float, p2x: float, p0y: float, p1y: float, p2y: float) -> float:
@@ -157,7 +173,7 @@ def to_flight(log: FlightLog) -> Flight:
     dbm = col("rssi") * 130 / 1023 - 130 if has("rssi") else None
 
     return Flight(t=t, gyro=gyro, sticks=sticks, quat=quat, motor=motor, rpm=rpm, rate=rate, gforce=gforce,
-                  amps=amps, volts=volts, dbm=dbm)
+                  amps=amps, volts=volts, dbm=dbm, ended_cleanly=log.ended_cleanly)
 
 
 def _log_key(log: FlightLog) -> str:

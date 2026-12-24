@@ -59,6 +59,7 @@ class Config:
     ffmpeg_path: Path | None = None
     ffprobe_path: Path | None = None
     overlay_style: str = "osd"
+    trim_idle: bool = True
 
 
 class _Track(Protocol):

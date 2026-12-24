@@ -11,8 +11,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .flightdata import Flight
+from .flightdata import Flight, true_runs
 from .sync import ClockModel
+from .trim import Timeline
 
 FPS = 30
 W, H = 1920, 1080
@@ -151,9 +152,13 @@ def _nice(lo: float, hi: float, step: float) -> tuple[float, float]:
 
 
 def finite_runs(values: np.ndarray) -> Iterator[tuple[int, int]]:
-    """Yield start and exclusive end indices for each uninterrupted run of samples."""
-    splits = np.flatnonzero(np.diff(np.isfinite(values), prepend=False, append=False))
-    yield from zip(splits[::2], splits[1::2])
+    """Return the start and exclusive end of each run of finite values."""
+    return true_runs(np.isfinite(values))
+
+
+def frame_count(duration: float) -> int:
+    """Count source grid times k / FPS that fall before the video ends."""
+    return math.ceil(duration * FPS - 1e-9)
 
 
 GRAPH_X0, GRAPH_X1 = 46, 194
@@ -178,21 +183,22 @@ class OverlayRenderer:
     video_box = (PANEL, VIDEO_W, H)
 
     def __init__(self, flights: list[Flight], clock: ClockModel, duration: float, first_pts: float = 0.0,
-                 *, style: str):
+                 *, style: str, timeline: Timeline | None = None):
         self.style = style
-        self.n_frames = int(math.ceil(duration * FPS - 1e-9))
+        self.n_source = frame_count(duration)
+        self.timeline = timeline
+        self._source_frames = np.arange(self.n_source) if timeline is None else timeline.source_frames()
+        self.n_frames = len(self._source_frames)
 
-        # Index i = frame k + TRAIL. The TRAIL frames before the video fill the stick trails.
-        n = TRAIL + self.n_frames
-        fc = np.asarray(clock.to_fc(first_pts + np.arange(-TRAIL, self.n_frames) / FPS))
+        # Index i = source frame + TRAIL. The pre-roll fills stick trails at the start of the video.
+        n = TRAIL + self.n_source
+        fc = np.asarray(clock.to_fc(first_pts + np.arange(-TRAIL, self.n_source) / FPS))
         self.covered = np.zeros(n, dtype=bool)
         series = {"sticks": 4, "quat": 3, "motor": 4, "rpm": 4, "rate": 0, "gforce": 0,
                   "amps": 0, "volts": 0, "dbm": 0}
         self.data = {key: np.full((n, width) if width else n, np.nan) for key, width in series.items()}
         for f in flights:
-            inside = (fc >= f.t[0]) & (fc <= f.t[-1])
-            j = np.clip(np.searchsorted(f.t, fc[inside]), 1, len(f.t) - 1)
-            nearest = j - ((f.t[j] - fc[inside]) >= (fc[inside] - f.t[j - 1]))
+            inside, nearest = f.samples_at(fc)
             self.covered |= inside
             for key in series:
                 values = getattr(f, key)
@@ -300,7 +306,7 @@ class OverlayRenderer:
         return slice(first, i + 1), self.graph_x[first - i0:]
 
     def render(self, k: int) -> bytes:
-        i = k + TRAIL
+        i = int(self._source_frames[k]) + TRAIL
         if self.style == "osd":
             return self._render_osd(self, i, self._osd_buffer)
         return self._render_current(i)

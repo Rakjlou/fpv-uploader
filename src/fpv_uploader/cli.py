@@ -37,10 +37,11 @@ def main(argv: list[str] | None = None) -> int:
 
     run = commands.add_parser("run", help="Process FPV videos.")
     run.add_argument("--unlisted", action="store_true")
-    run.add_argument("--state", type=Path, metavar="FILE")
 
     render = commands.add_parser("render", help="Render the videos to the output folder without uploading.")
-    render.add_argument("--state", type=Path, metavar="FILE")
+    for command in (run, render):
+        command.add_argument("--state", type=Path, metavar="FILE")
+        command.add_argument("--no-trim", action="store_true", help="Keep idle phases in flight folders.")
 
     tracks = commands.add_parser("tracks", help="Manage tracks.yaml.")
     track_commands = tracks.add_subparsers(dest="tracks_command", required=True)
@@ -70,12 +71,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
-        if args.command == "run":
-            return pipeline.run(cfg, dry_run=False, unlisted=args.unlisted, state_path=args.state,
-                                progress=progress)
-        if args.command == "render":
-            return pipeline.run(cfg, dry_run=True, unlisted=False, state_path=args.state,
-                                progress=progress)
+        if args.command in ("run", "render"):
+            if args.no_trim:
+                cfg.trim_idle = False
+            return pipeline.run(cfg, dry_run=args.command == "render", unlisted=getattr(args, "unlisted", False),
+                                state_path=args.state, progress=progress)
         if args.command == "import":
             from .importer import run_import
 

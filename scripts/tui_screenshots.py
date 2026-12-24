@@ -26,6 +26,7 @@ RENDER_OUTPUT = """Render only: flight numbers are provisional and use only loca
     Refined offset: +15.938 s, drift: +2.45 ms/s
     21 matching 10-second window(s), mean residual +1.0 ms, standard deviation 8.1 ms, max 20.0 ms
     → Video started 15.94 s after the drone powered on, clock drift +2.45 ms/s
+    Trimmed 0:57 of 6:52: 0:00-0:08, 2:10-2:38, 4:42-4:50, 6:39-6:52
     Flight data covers 87% of the video
   6 chapter(s)
   Rendering 1920x1080 video with telemetry (H.264)

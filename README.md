@@ -106,11 +106,20 @@ The tool synchronizes the video with the blackbox logs automatically. It compare
 If the drone restarts during a recording, keep the complete blackbox flash dump in the flight folder.
 The tool uses the order of the logs to detect clock resets. It checks each power cycle against the full video.
 All cycles must match in order. A short cycle with too little movement can prevent the render.
-The video keeps its full duration, including gaps between armings.
 If the synchronization is not certain, the tool stops with an error and makes no video. It never guesses.
 See the [synchronization review](docs/synchronization.md) for test results and how to check past flights.
 
-For a flight folder, the YouTube description also gets chapters: one chapter for each flight of 10 seconds or more.
+### Idle phases
+
+By default, the tool uses the blackbox data to cut idle phases from flight folders. It cuts time on the ground, crash flips and short failed takeoffs.
+It keeps 2 seconds after each flying phase to show the landing or crash. The next part starts 1.5 seconds before takeoff.
+The cuts are immediate. The music continues across each cut.
+If a log ends early, the tool keeps the video from that arming to the next arming or the end of the video.
+If the tool finds no flight, it keeps the full video.
+
+Set `trim_idle: false` in `config.yaml` to always keep idle phases. Use `--no-trim` on `run` or `render` to keep them for one run.
+
+For a flight folder, the YouTube description gets one chapter for each flight that lasts at least 10 seconds in the output.
 YouTube requires 3 chapters or more. With fewer, the tool adds no chapters.
 
 ## Flight numbers and playlist
@@ -189,6 +198,7 @@ Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
 - `--state FILE` (on `run` and `render`) selects a different state file. Use it for tests.
+- `--no-trim` (on `run` and `render`) keeps idle phases in flight folders.
 - `--port` and `--sd` (on `import`) set the drone serial port and the SD card folder. Examples: `--port COM4 --sd F:\` on Windows, `--port /dev/cu.usbmodem1 --sd /Volumes/DVR` on macOS.
 - `--debug` shows the full error traceback.
 

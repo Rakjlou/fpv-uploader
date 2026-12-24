@@ -3,26 +3,29 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from fpv_uploader.config import Config
 from fpv_uploader.media import count_video_packets, media_duration, probe
-from fpv_uploader.overlay import H, PANEL, OverlayRenderer
+from fpv_uploader.overlay import FPS, H, PANEL, OverlayRenderer
 from fpv_uploader.render import (
     AMBIENT_FILTER, RenderError, build_command, build_filtergraph, build_overlay_command, render_video,
 )
 from fpv_uploader.tracks import Track
+from fpv_uploader.trim import Timeline
 
 
 @dataclass
 class PanelFrames:
-    size = OverlayRenderer.size
-    video_box = OverlayRenderer.video_box
+    size: tuple[int, int] = OverlayRenderer.size
+    video_box: tuple[int, int, int] = OverlayRenderer.video_box
 
     ambient: bool = False
-    fps: int = 30
+    fps: int = FPS
     n_frames: int = 0
     frame: bytes = b""
+    timeline: Timeline | None = None
 
     def render(self, k: int) -> bytes:
         return self.frame
@@ -156,6 +159,48 @@ def test_render_video_with_ambient_panels(
     video = next(stream for stream in probe(ffprobe, output)["streams"] if stream["codec_type"] == "video")
     assert video["codec_name"] == "h264"
     assert (video["width"], video["height"]) == (1920, 1080)
+
+
+@pytest.mark.parametrize("ambient", [False, True])
+def test_render_cuts_keep_picture_and_audio_on_output_grid(
+    ambient: bool, ffmpeg_binaries: tuple[Path, Path], sample_tracks: tuple[Path, list[Track]],
+    cfg: Config, tmp_path: Path,
+) -> None:
+    ffmpeg, ffprobe = ffmpeg_binaries
+    _, tracks = sample_tracks
+    source = tmp_path / "ramp.avi"
+    # Encode a unique luma value per source frame so a dropped, duplicated or shifted frame shows up.
+    subprocess.run(
+        [
+            str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+            "-i", f"nullsrc=s=64x48:r={FPS}:d=3,geq=lum='16+2*N':cb=128:cr=128",
+            "-c:v", "ffv1", str(source),
+        ],
+        check=True,
+    )
+    timeline = Timeline(((9, 24), (61, 79)), 3 * FPS, FPS)
+    frame = bytes((64, 16, 8, 128)) * (32 * 48) if ambient else bytes(96 * 48 * 3)
+    panels = PanelFrames(
+        size=(96, 48), video_box=(16, 64, 48), ambient=ambient, n_frames=timeline.n_output,
+        frame=frame, timeline=timeline,
+    )
+    output = render_video(ffmpeg, ffprobe, source, tracks[:1], cfg, overlay=panels)
+
+    video, audio = probe(ffprobe, output)["streams"]
+    assert video["avg_frame_rate"] == f"{FPS}/1"
+    assert count_video_packets(ffprobe, output) == timeline.n_output
+    assert float(video["duration"]) == pytest.approx(timeline.duration, abs=0.001)
+    assert float(audio["duration"]) == pytest.approx(timeline.duration, abs=0.03)
+
+    pixels = subprocess.run(
+        [
+            str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(output),
+            "-vf", "crop=2:2:48:24,extractplanes=y", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
+        ],
+        capture_output=True, check=True,
+    ).stdout
+    luma = np.frombuffer(pixels, dtype=np.uint8).reshape(-1, 4).mean(axis=1)
+    np.testing.assert_allclose(luma, 16 + 2 * timeline.source_frames(), rtol=0, atol=1)
 
 
 def test_ffmpeg_failure_removes_partial_output(

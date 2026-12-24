@@ -49,11 +49,26 @@ def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pyt
         assert dry_run is True
         assert unlisted is False
         assert state_path == Path("x.json")
+        assert cfg.trim_idle is True
         return 0
 
     monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
 
     assert main(["render", "--state", "x.json", "--config", str(path)]) == 0
+
+
+@pytest.mark.parametrize("command", ["run", "render"])
+def test_no_trim_overrides_config(command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "custom.yaml"
+    path.write_text("trim_idle: true\n", encoding="utf-8")
+
+    def run(cfg: Config, **kwargs) -> int:
+        assert cfg.trim_idle is False
+        assert kwargs["dry_run"] is (command == "render")
+        return 0
+
+    monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
+    assert main([command, "--no-trim", "--config", str(path)]) == 0
 
 
 def test_render_validates_tracks(
