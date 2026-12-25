@@ -48,6 +48,44 @@ def test_bridges_a_two_and_a_half_second_throttle_chop(across_armings: bool) -> 
     assert timeline.keep == as_frames((3.5, 20))
 
 
+def test_keeps_a_long_coasting_dive() -> None:
+    flight = make_flight(5, 45)
+    dive = (15 <= flight.t) & (flight.t < 33)
+    flight.sticks[dive, 1] = 0
+    flight.gyro[dive, 0] = 50
+    # A dive has calm moments, but they are shorter than a stay on the ground.
+    flight.gyro[(20 <= flight.t) & (flight.t < 22), 0] = 0
+    timeline = build_timeline([flight], CLOCK, 50 * FPS, FPS)
+
+    assert timeline.keep == as_frames((3.5, 47))
+
+
+def test_cuts_ground_time_after_landing_without_disarming() -> None:
+    flight = make_flight(5, 45)
+    flight.sticks[(15 <= flight.t) & (flight.t < 33), 1] = 0
+    flight.gyro[(15 <= flight.t) & (flight.t < 20), 0] = 50  # The drone coasts down for 5 s, then sits still.
+    timeline = build_timeline([flight], CLOCK, 50 * FPS, FPS)
+
+    assert timeline.keep == as_frames((3.5, 22), (31.5, 47))
+
+
+def test_shaking_after_the_last_powered_frame_does_not_extend_the_flight() -> None:
+    flight = make_flight(5, 25)
+    flight.sticks[flight.t >= 17, 1] = 0
+    flight.gyro[flight.t >= 17] = 200
+    timeline = build_timeline([flight], CLOCK, 50 * FPS, FPS)
+
+    assert timeline.keep == as_frames((3.5, 19))
+
+
+def test_drops_a_crash_flip_arming() -> None:
+    flip = make_flight(22, 32, throttle=0)
+    flip.gyro[:] = 200
+    timeline = build_timeline([make_flight(5, 17), flip], CLOCK, 50 * FPS, FPS)
+
+    assert timeline.keep == as_frames((3.5, 19))
+
+
 def test_drops_short_arming_and_accepts_flight_without_rpm() -> None:
     flights = [make_flight(5, 17), make_flight(22, 26), make_flight(34, 46)]
     flights[-1].rpm = None

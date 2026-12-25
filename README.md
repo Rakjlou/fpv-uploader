@@ -143,6 +143,7 @@ See the [synchronization review](docs/synchronization.md) for test results and h
 ### Idle phases
 
 By default, the tool uses the blackbox data to cut idle phases from flight folders. It cuts time on the ground, crash flips and short failed takeoffs.
+It keeps long dives with the throttle at zero. Between two powered phases of an arming, it cuts only if the gyro shows that the drone is still.
 It keeps 2 seconds after each flying phase to show the landing or crash. The next part starts 1.5 seconds before takeoff.
 The cuts are immediate. The music continues across each cut.
 If a log ends early, the tool keeps the video from that arming to the next arming or the end of the video.

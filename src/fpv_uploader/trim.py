@@ -1,8 +1,10 @@
 """Use synced blackbox samples to find flying runs on the video frame grid.
 
-Bridge brief throttle chops, discard short attempts, and keep enough footage
-around each run to show takeoff and landing or crash. Keep footage after an
-incomplete log until another arming gives us evidence again.
+Low throttle alone does not mean the drone is on the ground: a long dive can
+coast for many seconds. Between two powered phases of an arming, only a still
+gyro proves a landing. Bridge brief throttle chops, discard short attempts, and
+keep enough footage around each run to show takeoff and landing or crash. Keep
+footage after an incomplete log until another arming gives us evidence again.
 """
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -17,6 +19,8 @@ if TYPE_CHECKING:
 MIN_THROTTLE = 0.15       # Stick fraction (0..1) above low throttle on the ground.
 MIN_RPM = 8000            # Mean RPM of the four motors, above idle even if throttle is raised.
 MAX_THROTTLE_CHOP = 3.0   # Seconds. Outdoor freestyle dives can coast for over 2 s. A 1 s gap cut real flight.
+STILL_GYRO = 10.0         # °/s on every axis. Armed on the ground reads about 1.5, a coasting dive about 50.
+MIN_STILL = 3.0           # Seconds below STILL_GYRO that prove a landing. Real dives stay below it for 1.1 s at most.
 MIN_FLIGHT = 8.0          # Seconds. Shorter runs are usually crash flips or failed takeoffs.
 LEAD_IN = 1.5             # Seconds of context before takeoff.
 LEAD_OUT = 2.0            # Seconds to show the landing or crash and its aftermath.
@@ -86,6 +90,20 @@ def _join(ranges: list[tuple[int, int]], min_gap: float) -> list[tuple[int, int]
     return joined
 
 
+def _fill_dives(moving: np.ndarray, gyro: np.ndarray, fps: int) -> np.ndarray:
+    """Count low throttle between powered frames as flight, except where the gyro proves a landing.
+
+    Low throttle before the first powered frame or after the last one stays idle:
+    crash flips and crashes shake the gyro without flying.
+    """
+    airborne = np.logical_or.accumulate(moving) & np.logical_or.accumulate(moving[::-1])[::-1]
+    still = airborne & ~moving & (np.abs(gyro).max(axis=1) < STILL_GYRO)
+    for start, end in true_runs(still):
+        if end - start >= MIN_STILL * fps:
+            airborne[start:end] = False
+    return airborne
+
+
 def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fps: int) -> Timeline | None:
     """Return the footage to keep, or None if no flying run qualified."""
     fc = np.asarray(clock.to_fc(np.arange(n_source) / fps))
@@ -98,7 +116,7 @@ def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fp
             moving = flight.sticks[nearest, 1] > MIN_THROTTLE
             if flight.rpm is not None:
                 moving &= flight.rpm[nearest].mean(axis=1) > MIN_RPM
-            flying[inside] |= moving
+            flying[inside] |= _fill_dives(moving, flight.gyro[nearest], fps)
 
     runs = _join(list(true_runs(flying)), MAX_THROTTLE_CHOP * fps)
     keep = [
