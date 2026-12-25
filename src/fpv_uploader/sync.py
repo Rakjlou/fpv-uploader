@@ -594,6 +594,8 @@ def synchronize(
 
     Search the full recording independently for every power cycle. Restricting the
     next search to the remaining video could hide a rival or a conflict in flash order.
+    The logs can continue after the recording stops. Leave out a cycle only when flash order
+    and the verified clock before it prove that none of its armings can be in the video.
     """
     observer.check()
     trace = observer.sync if observer.wants_sync else None
@@ -609,6 +611,14 @@ def synchronize(
     for i, cycle in enumerate(cycles, 1):
         observer.check()
         label = f"Power cycle {i}/{len(cycles)}"
+        if aligned:
+            # The drone cannot power on before the previous disarm. The fastest allowed clock gives the
+            # earliest possible arming. Every later cycle starts after this one, so none can be visible.
+            earliest = aligned[-1].end + cycle[0].start / (1 + MAX_DRIFT)
+            if earliest >= flow[-1, 1]:
+                observer.message(f"    {label}: skipped with any later cycle. It cannot arm before {earliest:.2f} s, "
+                                 f"and the video ends at {flow[-1, 1]:.2f} s.")
+                break
         observer.message(f"    {label} ({len(cycle)} arming(s))")
         try:
             clock = find_clock(flow, cycle, observer.message, trace, (i, len(cycles)))

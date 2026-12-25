@@ -147,6 +147,29 @@ def test_synchronize_rejects_armings_outside_recording(monkeypatch, scenario) ->
         synchronize(np.array([[0, 140]]), [flights[:1], flights[:2]])
 
 
+@pytest.mark.parametrize(("video_end", "searched"), [(79, 1), (81, 2)])
+def test_synchronize_skips_only_cycles_that_must_start_after_the_video(monkeypatch, scenario, video_end, searched) -> None:
+    flights, _ = scenario
+    # The first arming ends at video second 60. The next cycle arms 20 s after power-on, so at second 79.9 at best.
+    calls = []
+
+    def find(flow, cycle, *args):
+        calls.append(cycle)
+        if len(calls) == 2:
+            raise SyncError("Ambiguous")
+        return ClockModel(0, 0)
+
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    cycles = [flights[:1], flights[:1], flights[:1]]
+    if searched == 1:
+        aligned, _ = synchronize(np.array([[0, video_end]]), cycles)
+        assert [f.gyro is flights[0].gyro for f in aligned] == [True]
+    else:
+        with pytest.raises(SyncError, match="Power cycle 2/3"):
+            synchronize(np.array([[0, video_end]]), cycles)
+    assert len(calls) == searched
+
+
 def test_short_clip_can_recover_from_poor_coarse_drift() -> None:
     rng = np.random.default_rng(0)
     flight = make_flight(12.3, 26, rng)
