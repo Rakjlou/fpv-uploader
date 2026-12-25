@@ -31,7 +31,7 @@ from .station import EVENT_LIMIT, Station
 from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SURFACE,
                       Checkbox, Readout, Rows, Thumbnail, checked, gauge, timeline)
 
-STAGES = ("Import", "Render", "Publish")
+STAGES = ("Import", "Render", "Publish")  # the first letter of each name is its key
 DEVICE_NAMES = {ImportDevice.CARD: "SD CARD", ImportDevice.DRONE: "DRONE"}
 PHASE_NAMES = {
     Phase.WAITING: "Waiting",
@@ -229,7 +229,8 @@ class FpvUploaderApp(App[None]):
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (100, "-wide")]
     COMMANDS = {StationCommands}
     BINDINGS = [
-        *(Binding(str(i), f"stage({i})", show=False) for i in range(10)),
+        *(Binding(name[0].lower(), f"stage({i})", show=False) for i, name in enumerate(STAGES, 1)),
+        *(Binding(str(i), f"assign({i})", show=False) for i in range(10)),
         Binding("g", "go", "GO"),
         Binding("a", "auto", show=False),
         Binding("l", "log", "Log"),
@@ -238,8 +239,7 @@ class FpvUploaderApp(App[None]):
         Binding("escape", "leave", show=False, priority=True),
         *(Binding(key, f"context('{action}')", label) for key, label, action in (
             ("space", "Toggle", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
-            ("r", "Render again", "reroll"), ("x", "Unassign", "unassign"), ("u", "Undo", "undo"),
-            ("b", "All clips", "every"),
+            ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
             ("o", "Open", "open"), ("t", "Templates", "templates"), ("v", "Watch sync", "watch"),
         )),
     ]
@@ -501,7 +501,7 @@ class FpvUploaderApp(App[None]):
         counts = (len(s.plan.clips) if not s.import_job else 0, len(self.render_queue), len(self.publish_records))
         for index, (name, count) in enumerate(zip(STAGES, counts), 1):
             tab = self.query_one(f"#stage-{index}", Button)
-            label = f"{index} {name}" + (f" {count}" if count else "")
+            label = f"{name[0].lower()}  {name}" + (f" {count}" if count else "")
             if tab.label.plain != label:
                 tab.label = label
             tab.set_class(index == self.stage, "current")
@@ -938,9 +938,6 @@ class FpvUploaderApp(App[None]):
                 actions["space"] = ("Toggle", "toggle")
             if s.can_link(r):
                 actions["k"] = ("Link logs", "link")
-        if (self.stage == 3 and not s.auto and not s.batch and self.publish_record
-                and self.publish_record.status == Status.RENDERED):
-            actions["r"] = ("Render again", "reroll")
         if self.watched_record is not None:
             actions["v"] = ("Watch sync", "watch")
         if self.stage == 3 and not s.batch and s.cfg and not s.config_error:
@@ -967,21 +964,21 @@ class FpvUploaderApp(App[None]):
             return action in ("focus_next", "focus_previous")
         if self.station.stopping:
             return action == "log"
-        if isinstance(self.focused, FIELDS) and action in ("stage", "go", "log", "help", "context", "auto"):
+        if isinstance(self.focused, FIELDS) and action in ("stage", "assign", "go", "log", "help", "context", "auto"):
             return False
         if action == "leave":
             return isinstance(self.focused, FIELDS) or self.linking or self.escape_job() is not None
-        if action == "stage":
-            return self.linking or 1 <= parameters[0] <= len(STAGES)
+        if action == "assign":
+            return self.linking
         if action == "context":
             return any(parameters[0] == name for _, name in self.context_actions().values())
         return True
 
     async def action_stage(self, index):
-        if self.linking:
-            await self.assign_logs(index)
-        else:
-            await self.show_stage(index)
+        await self.show_stage(index)
+
+    async def action_assign(self, digit):
+        await self.assign_logs(digit)
 
     async def show_stage(self, index):
         if self.station.auto_job:
@@ -1136,7 +1133,7 @@ class FpvUploaderApp(App[None]):
     def action_help(self):
         self.leave_flow()
         self.push_screen(Confirm("GROUND STATION KEYS",
-                                 "1–3  Switch stages\nA  Auto: verify, erase clips + flash, render and publish publicly\nG  GO for this stage\nL  Open or close the job log\n"
+                                 "I / R / P  Go to Import, Render or Publish\nA  Auto: verify, erase clips + flash, render and publish publicly\nG  GO for this stage\nL  Open or close the job log\n"
                                  "Tab / Shift+Tab  Move focus\nArrows  Move through rows or choices\n"
                                  "Ctrl+A  Select all clips\nSpace  Toggle a row\nV  Watch the sync of a render\nB  Give a log to all clips\nEsc  Leave a field, go back or stop the current job\n"
                                  "Ctrl+P  Commands\nCtrl+Q  Quit", cancel=False))

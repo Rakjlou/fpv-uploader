@@ -697,7 +697,7 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
         rig.pump()
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
-            await pilot.press("2")
+            await pilot.press("r")
             app.begin_render([s.recordings[0]])
             await until(pilot, lambda: entered.is_set() and len(app.query(SyncScope)) == 1
                         and len(s.recordings[0].trace.later) == 3)
@@ -922,7 +922,7 @@ def test_pilot_three_ready_videos_one_click(rig):
         rig.pump()
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.press("3")
+            await pilot.press("p")
             await until(pilot, lambda: "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
             await pilot.click("#go")
             await until(pilot, lambda: not s.batch and len(rig.uploads) == 3)
@@ -943,12 +943,14 @@ def test_settings_are_saved_in_their_stages(rig):
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.click("#default-erase")
             await until(pilot, lambda: not s.cfg.import_erase)
-            await pilot.press("2")
+            await pilot.press("r")
             await pilot.click("#default-trim")
             await until(pilot, lambda: not s.cfg.trim_idle)
             app.query_one("#default-panels", Select).value = "Classic"
             await until(pilot, lambda: s.cfg.overlay_style == "current")
-            await pilot.press("3")
+            await pilot.press("i")
+            assert app.stage == 1
+            await pilot.press("p")
             app.query_one("#default-playlist", Select).value = ""
             await until(pilot, lambda: not s.cfg.playlist_id)
             app.query_one("#default-playlist", Select).value = "flights"

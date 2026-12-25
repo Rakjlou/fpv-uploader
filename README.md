@@ -35,7 +35,7 @@ Before the first video, do these steps one time:
 - macOS: double-click `fpv-uploader.command`.
 - Terminal: run `uv run fpv-uploader tui`.
 
-Use the mouse or press **1** to **3** to switch between Import, Render and Publish.
+Use the mouse or press **I**, **R** or **P** to go to Import, Render or Publish.
 Press **G** to run the action shown at the bottom of the screen. Press **L** to see job messages.
 Press **?** for more keys and **Ctrl+Q** to quit.
 
