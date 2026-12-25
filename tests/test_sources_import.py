@@ -740,3 +740,41 @@ def test_keep_ejects_verified_videos_while_blackbox_is_still_verifying(
     monkeypatch.setattr(importer, "read_logs", verify)
     importer.run_import(cfg, card=card, keep=True)
     assert ejected.is_set() and video.exists() and not msp.serial.erased and msp.serial.closed
+
+
+@pytest.mark.parametrize("change", ["extra", "empty", "previous", "changed"])
+def test_single_flight_rechecks_before_erasing(import_setup, change):
+    cfg, card, video, msp, _ = import_setup
+    if change == "empty":
+        msp.serial.flash.clear()
+    elif change == "extra":
+        touch(video.with_name("PICT0002.AVI"), b"new")
+    elif change == "previous":
+        touch(cfg.done_dir / video.name, video.read_bytes())
+
+    def status(device, phase):
+        if change == "changed" and device == importer.Device.CARD and phase == importer.Phase.VERIFIED:
+            video.write_bytes(b"replacement clip")
+
+    with pytest.raises(FpvError):
+        importer.run_import(cfg, card=card, videos=[video], single_flight=True, status=status)
+    assert video.exists() and not msp.serial.erased
+
+
+@pytest.mark.parametrize("change", ["replaced", "removed"])
+def test_import_keeps_card_and_flash_when_the_card_changes(import_setup, change):
+    cfg, card, video, msp, _ = import_setup
+    second = touch(video.with_name("PICT0002.AVI"), b"second")
+
+    def status(device, phase):
+        if device == importer.Device.CARD and phase == importer.Phase.VERIFIED:
+            if change == "replaced":
+                second.write_bytes(b"another card's clip")
+            else:
+                second.unlink()
+
+    with pytest.raises(importer.ImportFailure, match="card changed during the import") as exc:
+        importer.run_import(cfg, card=card, status=status)
+    folder, = cfg.videos_dir.iterdir()
+    assert not exc.value.erased and video.exists() and not msp.serial.erased
+    assert (folder / second.name).read_bytes() == b"second"

@@ -6,9 +6,6 @@ the station. The import's erase boundary shares a lock with Stop and Quit.
 """
 
 import random
-import shutil
-import subprocess
-import sys
 import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +14,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 
 from PIL import Image
@@ -29,7 +26,7 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
-from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Recording, Status, SyncTrace, Templates
+from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Recording, Status, SyncTrace, Templates, metadata_error
 
 POLL_SECONDS = 1
 PORT_RETRY_SECONDS = 4
@@ -46,11 +43,6 @@ def _error_text(error):
     return (str(error) or type(error).__name__) if error else ""
 
 
-def _fingerprint(path):
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
-
-
 def _ffprobe(cfg):
     with suppress(FpvError):
         return media.resolve_ffprobe(cfg)
@@ -64,7 +56,7 @@ def _duration(ffprobe, path):
 
 def _thumbnail(path, previous, current):
     try:
-        stamp = path, _fingerprint(path)
+        stamp = path, importer.file_stamp(path)
         image = previous.get(stamp)
         if image is None:
             with Image.open(path) as source:
@@ -86,7 +78,6 @@ class Station:
         self.card = Device(detail="Insert the DVR card")
         self.youtube = Device(detail="Checking sign-in")
         self.flash = self.flash_total = 0
-        self.card_total = 0
         self.port = None
         self.card_root = None
         self.download, self.erase, self.auto_render = True, True, True
@@ -119,6 +110,12 @@ class Station:
         self._traced = []
         self._linking = self._previewing = None
         self._auto_folders = set()
+        self.auto = False
+        self.auto_job: ImportJob | None = None
+        self.batch: deque[Recording] = deque()
+        self.batch_total = 0
+        self.last_upload: Recording | None = None
+        self.flow_error = ""
         self._settings = {}
         self._preview_error = None
 
@@ -150,7 +147,7 @@ class Station:
     def start(self):
         self._started = True
 
-    def tick(self):
+    def tick(self, *, allow_flow=True):
         while True:
             try:
                 handle, args = self._events.get_nowait()
@@ -166,6 +163,106 @@ class Station:
             self._poll()
         self._start_next_render()
         self._save_settings()
+        if allow_flow:
+            self.advance_flow()
+
+    @property
+    def auto_wait(self):
+        if not self.authorized or not self.cfg or not self.cfg.playlist_id:
+            return "Set up YouTube in Publish"
+        if self.cfg.overlay_style == "off":
+            return "Enable telemetry in Render"
+        if not self.card_root or not self.card_loaded or len(self.clips) != 1 or self.clips[0].imported or not self.clips[0].size:
+            return "Waiting for exactly one new clip"
+        if not self.clips[0].seconds:
+            return "Cannot read the clip duration"
+        if not self.port or not self.flash or self.drone.lamp not in ("ready", "safe"):
+            return "Waiting for blackbox data"
+        return ""
+
+    def stop_flow(self, error=""):
+        self.auto = False
+        self.auto_job = None
+        self.batch.clear()
+        if error:
+            self.flow_error = error
+            if error != self.events[-1]:  # _finish has already logged a worker's error
+                self.add_event(error)
+
+    def set_auto(self, enabled):
+        if not enabled:
+            self.stop_flow()
+            if self.active(Status.PUBLISHING):
+                self.add_event("Auto off. Current upload continues. Press Esc to stop it.")
+        elif not self.running and not self.batch and self.cfg and not self.config_error:
+            if self.import_job:
+                self.reset_import()
+            self.flow_error = ""
+            self.auto = True
+
+    def advance_flow(self):
+        """Continue only after the previous worker's state has landed on disk and been rescanned."""
+        if not (self.auto or self.batch) or self.stopping:
+            return
+        if self.config_error:
+            self.stop_flow(self.config_error)
+            return
+        if self._loaded != self._revision or self.working.keys() & {"settings", "account", "publish"}:
+            return
+        if self.batch:
+            self._publish_next()
+            return
+        if self.auto_job is None:
+            if not self.running and not self.auto_wait and not self.working.keys() & {"card", "probe", "poll"}:
+                if self.start_import(automatic=True):
+                    self.auto_job = self.import_job
+            return
+        job = self.auto_job
+        if not job.done:
+            return
+        if job.error:
+            self.stop_flow(job.error)
+            return
+        record = self.imported_record(job)
+        if not record or not record.source.logs or record.status not in (Status.QUEUED, Status.RENDERING, Status.RENDERED):
+            self.stop_flow((record and record.render and record.render.error) or "Auto stopped. Check Render.")
+        elif record.status == Status.RENDERED:
+            # The panels setting can change between the import and the render.
+            if not record.sidecar or record.sidecar.settings["overlay_style"] == "off":
+                self.stop_flow("Auto stopped. The video was rendered without telemetry.")
+            else:
+                self.start_batch([record])
+
+    def start_batch(self, records):
+        """Freeze membership and order. Each upload needs a fresh playlist number."""
+        if self.batch or not records or self.stopping:
+            return
+        self.flow_error = ""
+        self._preview_error = None  # an explicit publish also retries a failed preview
+        self.batch_total = len(records)
+        self.batch.extend(records)
+        self._publish_next()
+
+    def _publish_next(self):
+        record = self.batch[0]
+        if (self.get(record.name) is not record or not self.authorized or not self.cfg.playlist_id
+                or record.status not in (Status.RENDERED, Status.RESUME)):
+            self.stop_flow("Publication paused. Check the queue and YouTube account.")
+            return
+        if not self.can_publish(record):
+            return
+        if record.status == Status.RENDERED:
+            if self.preview_failed(record):
+                self.stop_flow("Preview failed. Retry in Publish.")
+                return
+            if record.preview is None:
+                self.prepare_publish(record)
+                return
+            error = metadata_error(self.text(record, True), self.text(record, False))
+            if error or record.review_number is not None:
+                self.stop_flow(error or "Flight number changed. Review the edited text.")
+                return
+        self.start_publish(record)
 
     def reload(self, *, card_changed=False):
         self._revision += 1
@@ -187,7 +284,7 @@ class Station:
             seen = set()
             for item in result.sources:
                 try:
-                    stamp = _fingerprint(item.video)
+                    stamp = importer.file_stamp(item.video)
                     cached = self._media_cache.get(stamp)
                     if cached is None:
                         cached = file_sha256(item.video), _duration(ffprobe, item.video)
@@ -236,7 +333,7 @@ class Station:
                 )):
                     self._preview_error = None
                     for record in self.recordings:
-                        record.preview = None
+                        record.drop_preview()
                 if (cfg.videos_dir, cfg.done_dir) != (old.videos_dir, old.done_dir):
                     self._card_revision += 1
             if old is None or self.erase == old.import_erase:
@@ -262,7 +359,8 @@ class Station:
                     # Preserve the selected recording and draft when the disk
                     # reload lands while a confirmation dialog is open.
                     if old.sidecar != record.sidecar:
-                        old.preview, old.thumbnail_index = None, None
+                        old.drop_preview()
+                        old.thumbnail_index = None
                     old.source, old.clip = record.source, record.clip
                     old.sidecar, old.record = record.sidecar, record.record
                     # The preview worker may have a newer JPEG than the scan.
@@ -339,7 +437,7 @@ class Station:
                 return ports, mounted if mounted and mounted.is_dir() else None, None, ""
             try:
                 root, paths = importer.find_dvr_videos(cfg)
-                return ports, root, [(path, _fingerprint(path)) for path in paths], ""
+                return ports, root, [(path, importer.file_stamp(path)) for path in paths], ""
             except importer.NoCardError:
                 return ports, None, [], ""
             except FpvError as exc:
@@ -367,7 +465,6 @@ class Station:
                              Device("DVR" if root else "", "Reading clips" if root else
                                     detail or "Insert the DVR card", "ready" if root else "absent"))
                 self.clips = []
-                self.card_total = 0
                 self._card_scan = None
             elif not root and self.card.lamp != "safe":
                 self.card.detail = detail or "Insert the DVR card"
@@ -381,6 +478,7 @@ class Station:
         scan = root, revision, stamps
         if scan == self._card_scan:
             return
+        self._card_scan = None  # never import against stale clip metadata if the new scan fails
 
         def work():
             index = importer.imported_video_index(cfg) if stamps else {}
@@ -393,16 +491,11 @@ class Station:
                 saved = importer.already_imported(cfg, path, index=index)
                 clips.append(Clip(path, size, seconds, saved, not saved))
             self._card_cache = cache
-            try:
-                total = shutil.disk_usage(root).total
-            except OSError:
-                total = 0
-            return clips, total
+            return clips
 
-        def finished(result, error):
+        def finished(clips, error):
             if error or self.importing or root != self.card_root or revision != self._card_revision:
                 return
-            clips, self.card_total = result
             selected = {(c.path, c.size, c.imported): c.selected for c in self.clips}
             for c in clips:
                 c.selected = selected.get((c.path, c.size, c.imported), c.selected)
@@ -474,9 +567,13 @@ class Station:
             self.card = Device(detail="Insert the DVR card")
         self.erase, self.download = self.cfg.import_erase, True
 
-    def start_import(self, shown: ImportPlan | None = None):
+    def start_import(self, shown: ImportPlan | None = None, *, automatic=False):
         plan = self.plan
-        if not self.can_import or (shown is not None and shown != plan):
+        if automatic:
+            if self.auto_wait or self.import_job or not self.auto:
+                return False
+            plan = ImportPlan(self.card_root, tuple(self.clips), self.port, True, True)
+        elif not self.can_import or (shown is not None and shown != plan):
             return False
         cfg, retrying = self.cfg, self.retrying_import
         lanes = {ImportDevice.CARD: Lane(ImportDevice.CARD)}
@@ -484,7 +581,7 @@ class Station:
         if plan.port:
             lanes[ImportDevice.DRONE] = Lane(ImportDevice.DRONE)
             lanes[ImportDevice.DRONE].meter.total = self.flash
-        job = self.import_job = ImportJob(plan, self.auto_render, lanes)
+        job = self.import_job = ImportJob(plan, automatic or self.auto_render, lanes)
 
         def status(device, phase):
             if device == ImportDevice.CARD and phase == Phase.ERASING:
@@ -507,7 +604,7 @@ class Station:
                     cfg, keep=not plan.erase, no_blackbox=not plan.port, port=plan.port, card=plan.card,
                     videos=[c.path for c in plan.clips], cancelled=job.cancelled,
                     out=out, progress=lambda device: self._progress(lanes[device].meter.update),
-                    status=status, keep_flash=not plan.erase_flash, event=event,
+                    status=status, keep_flash=not plan.erase_flash, event=event, single_flight=automatic,
                 )
 
         def finished(result, error):
@@ -524,6 +621,7 @@ class Station:
                     self._auto_folders.add(result.folder)
             self.reload(card_changed=True)
 
+        self.flow_error = ""
         self.add_event("Retrying import." if retrying else "Import started.")
         return self._submit("import", work, finished)
 
@@ -558,6 +656,11 @@ class Station:
     def get(self, name):
         return next((r for r in self.recordings if r.name == name), None)
 
+    def imported_record(self, job, *statuses):
+        """Return the first recording of an import, optionally only in the given statuses."""
+        return next((r for r in self.recordings if r.source and r.source.folder in job.folders
+                     and (not statuses or r.status in statuses)), None)
+
     @property
     def active_recordings(self):
         return [r for r in self.recordings if r.status in (Status.RENDERING, Status.PUBLISHING)]
@@ -577,6 +680,7 @@ class Station:
         for r in records:
             if (self.cfg and not self.config_error and r.source and not self.conflict(r)
                     and r.status in (Status.READY, Status.FAILED, Status.RENDERED)):
+                self.flow_error = ""
                 r.status, r.selected = Status.QUEUED, False
                 self._render_queue.append(r.name)
 
@@ -592,6 +696,7 @@ class Station:
         cfg = replace(self.cfg, overlay_style=PANELS[self.panels_for(record)], trim_idle=self.trim_for(record))
         source = record.source if cfg.overlay_style != "off" else replace(record.source, logs=[])
         job = record.render = Job()
+        record.render_frame = None
         record.trace = SyncTrace()
         record.status = Status.RENDERING
         job.begin("PREPARE")
@@ -614,12 +719,13 @@ class Station:
 
         def finished(result, error):
             job.done, job.error = True, _error_text(error)
+            record.render_frame = None
             record.sync_failed = isinstance(error, SyncError)
             record.trace.thin()  # a render that failed during optical flow ends the stage too
             record.status = Status.FAILED if error else Status.RENDERED
             if not error:
                 record.sidecar, record.thumbnail_index = result
-                record.preview = None
+                record.drop_preview()
             self.reload()
 
         self._submit("render", work, finished)
@@ -725,10 +831,11 @@ class Station:
     @property
     def playlist_label(self):
         playlist = self.cfg.playlist_id if self.cfg else None
-        return self.playlists.get(playlist, playlist) if playlist else "Choose a playlist in Setup"
+        return self.playlists.get(playlist, playlist) if playlist else "Choose a playlist"
 
     def retry_preview(self, record):
         self._preview_error = None
+        self.flow_error = ""
         self.prepare_publish(record)
 
     def prepare_publish(self, record):
@@ -767,6 +874,8 @@ class Station:
                 self._preview_error = None
                 current.preview, current.image = result
                 current.thumbnail_index = current.preview.index
+                if current.review_number == current.preview.index:
+                    current.review_number = None
                 if current.review_number is not None:
                     self.add_event(f"Flight number changed from {current.review_number} to {current.preview.index}. "
                                    "Review the new preview. Your edits are kept.")
@@ -816,17 +925,28 @@ class Station:
             job.done, job.error = True, _error_text(error)
             record.status = Status.RENDERED if error else Status.PUBLISHED
             if error:
+                self.stop_flow(job.error)
                 self._auth_error(error)
                 if isinstance(error, pipeline.StalePublishPreview):
                     record.review_number, record.preview = preview.index, None
                     self.retry_preview(record)
             else:
                 record.record = result
+                self.last_upload = record
+                if self.batch and self.batch[0] is record:
+                    self.batch.popleft()
+                    if self.batch:
+                        self.batch[0].drop_preview()
+                    elif self.auto_job:
+                        self.auto_job = None
+                        self.reset_import()
+                        self._probe_after = 0
             self.reload(card_changed=True)
 
         self._submit("publish", work, finished)
 
     def stop_publish(self):
+        self.stop_flow()
         if record := self.active(Status.PUBLISHING):
             record.publish.cancelled.set()
 
@@ -874,13 +994,6 @@ class Station:
 
         self._submit("settings", partial(update_config, self.config_path, changes), finished)
 
-    @property
-    def folders(self):
-        if self.cfg is None:
-            return {}
-        return {"Clips folder": self.cfg.videos_dir, "Renders folder": self.cfg.output_dir,
-                "Archive folder": self.cfg.done_dir, "Music folder": self.cfg.tracks_dir}
-
     def add_music(self):
         cfg = self.cfg
         if not cfg or self.config_error:
@@ -898,15 +1011,8 @@ class Station:
 
     def open(self, target):
         def work():
-            if isinstance(target, str):
-                if not webbrowser.open(target):
-                    raise FpvError(f"Cannot open {target}.")
-            elif sys.platform == "win32":
-                from os import startfile
-                startfile(target)
-            else:
-                command = "open" if sys.platform == "darwin" else "xdg-open"
-                subprocess.run([command, target], check=True, capture_output=True)
+            if not webbrowser.open(target):
+                raise FpvError(f"Cannot open {target}.")
 
         self._submit("open", work, lambda *_: None)
 
@@ -914,9 +1020,38 @@ class Station:
 class StationObserver(JobObserver):
     """Send updates in stage order, leaving all job state on the UI thread."""
 
+    PREVIEW_INTERVAL = 0.5  # seconds between live preview samples
+
     def __init__(self, station, job, record=None):
         self.station, self.job, self.record = station, job, record
-        self.wants_sync = record is not None
+        self.wants_sync = self.wants_preview = record is not None
+        self._preview_at = float("-inf")
+        self._sampler = None
+
+    def preview(self, source, seconds, frames=None):
+        """Sample on a side thread, at most one at a time, so that the render never waits for the picture."""
+        if self.record is None:
+            return
+        now = self.station.clock()
+        if now < self._preview_at or (self._sampler and self._sampler.is_alive()):
+            return
+        self._preview_at = now + self.PREVIEW_INTERVAL
+        with suppress(Exception):  # The preview is optional. It must not fail the render.
+            from . import preview as live
+
+            seconds, output, telemetry = live.snapshot(frames, seconds)
+
+            def sample():
+                frame = live.PreviewFrame(live.read_picture(source, seconds), seconds, output, telemetry)
+                self.station._events.put((self._show_preview, (frame,)))
+
+            self._sampler = Thread(target=sample, name="render-preview", daemon=True)
+            self._sampler.start()
+
+    def _show_preview(self, frame):
+        # A sample can arrive after its render ended or after another one started.
+        if self.record.render is self.job and not self.job.done and not self.job.cancelled.is_set():
+            self.record.render_frame = frame
 
     def sync(self, item):
         self.station._events.put((self.station._sync_item, (self.record, item)))

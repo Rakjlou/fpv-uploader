@@ -147,6 +147,10 @@ class Rig:
         record.playlist_item_id = "entry"
         save_state(state_path, state)
         item.video.unlink()
+        if item.folder and item.logs:
+            for log in item.logs:
+                log.unlink()
+            item.folder.rmdir()
         for suffix in (".mov", ".jpg", ".json"):
             pipeline.render_path(cfg, item.output_name).with_suffix(suffix).unlink(missing_ok=True)
         return record
@@ -546,7 +550,7 @@ async def until(pilot, condition):
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
-def test_pilot_happy_path_and_public_confirmation(rig, monkeypatch, size):
+def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
     from textual.widgets import RichLog
 
     from fpv_uploader.tui import FpvUploaderApp
@@ -567,13 +571,10 @@ def test_pilot_happy_path_and_public_confirmation(rig, monkeypatch, size):
             assert not isinstance(app.screen, Confirm)
             rig.time += 1
             await pilot.press("g")
-            assert isinstance(app.screen, Confirm)
-            assert "Test Flights" in app.screen.copy and "Test Pilot" in app.screen.copy
-            assert not rig.uploads
-            await pilot.press("enter")
-            await until(pilot, lambda: app.publish_record.status == "Published")
+            await until(pilot, lambda: s.last_upload is not None)
             assert rig.uploads[0][0] == "public"
-            assert app.publish_record.link == "https://youtu.be/uploaded"
+            assert s.last_upload.link == "https://youtu.be/uploaded"
+            assert not app.publish_records and not app.render_queue
             app.action_log()
             log = app.query_one(RichLog)
             await pilot.pause()
@@ -808,3 +809,279 @@ def test_old_uploads_without_a_thumbnail_are_published(rig):
     rig.pump()
     assert {r.name: r.status for r in rig.station.recordings} == {
         "old/PICT1.AVI": "Published", "cut/PICT1.AVI": "Problem"}
+
+
+def test_auto_single_flight_and_rearm_without_publishing_backlog(rig):
+    other = rig.cfg.videos_dir / "previous.avi"
+    other.write_bytes(b"old flight")
+    s = rig.ready()
+    s.start_render(s.recordings)
+    rig.pump()
+    s.erase = s.download = s.auto_render = False
+    s.set_auto(True)
+    rig.pump()
+    assert len(rig.imports) == len(rig.uploads) == 1
+    assert not any(rig.imports[0][key] for key in ("keep", "keep_flash", "no_blackbox"))
+    assert rig.renders[-1][1].logs and s.get(other.name).status == "Rendered"
+    assert s.auto and s.import_job is None and not s.batch
+    rig.poll()
+    assert len(rig.imports) == 1
+    rig.paths = [rig.clip("PICT3.AVI")]
+    rig.poll()
+    assert len(rig.imports) == len(rig.uploads) == 2
+
+
+def test_auto_waits_for_exactly_one_new_clip_flash_and_youtube(rig):
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    s = rig.ready()
+    s.clips[-1].selected = False
+    s.set_auto(True)
+    rig.pump()
+    assert not rig.imports
+    rig.paths.pop()
+    s.flash = 0
+    rig.poll()
+    assert not rig.imports
+    s.flash = 10
+    s.youtube.lamp = "attention"
+    rig.poll()
+    assert not rig.imports
+    s.set_auto(False)
+    s.youtube.lamp = "ready"
+    rig.poll()
+    assert not rig.imports
+
+
+def test_auto_disarms_after_sync_error(rig, monkeypatch):
+    def fail(*args, **kwargs):
+        raise SyncError("Failed to sync")
+
+    monkeypatch.setattr(pipeline, "render_source", fail)
+    s = rig.ready()
+    s.set_auto(True)
+    rig.pump()
+    rig.poll()
+    assert not s.auto and s.flow_error == "Failed to sync"
+    assert len(rig.imports) == 1 and not rig.uploads
+
+
+def test_publish_batch_refreshes_number_and_stops_on_failure(rig, monkeypatch):
+    for i in range(3):
+        (rig.cfg.videos_dir / f"clip{i}.avi").write_bytes(bytes([i]))
+    s = rig.ready()
+    s.start_render(s.recordings)
+    rig.pump()
+    for r in s.recordings:
+        s.prepare_publish(r)
+        rig.pump()
+    s.recordings[1].visibility = "Private"
+
+    def publish(*args, **kwargs):
+        if len(rig.uploads) == 2:
+            raise FpvError("offline")
+        return rig.publish(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "publish_source", publish)
+    s.start_batch(s.recordings)
+    rig.pump()
+    assert [(privacy, preview.index) for privacy, preview in rig.uploads] == [("public", 25), ("private", 26)]
+    assert not s.batch and "offline" in s.flow_error
+    assert s.get("clip2.avi").status == "Rendered"
+
+
+def test_real_import_icons_and_auto_button(rig):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    async def drive():
+        s = rig.ready()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            for width in (80, 184):
+                await pilot.resize_terminal(width, 24)
+                await pilot.pause()
+                card, drone = app.query(".icon")
+                assert (card.region.center[0] + drone.region.center[0]) / 2 == width / 2
+                assert not app.query("#stage-4")
+            await pilot.click("#auto")
+            await until(pilot, lambda: s.last_upload is not None and app.stage == 1)
+            assert s.auto and s.import_job is None
+            await pilot.click("#auto")
+            assert not s.auto
+
+    asyncio.run(drive())
+
+
+def test_pilot_three_ready_videos_one_click(rig):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    async def drive():
+        for i in range(3):
+            (rig.cfg.videos_dir / f"clip{i}.avi").write_bytes(bytes([i]))
+        s = rig.ready()
+        s.start_render(s.recordings)
+        rig.pump()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("3")
+            await until(pilot, lambda: "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
+            await pilot.click("#go")
+            await until(pilot, lambda: not s.batch and len(rig.uploads) == 3)
+            assert [r.index for _, r in rig.uploads] == [25, 26, 27]
+            assert not app.publish_records
+
+    asyncio.run(drive())
+
+
+def test_settings_are_saved_in_their_stages(rig):
+    from textual.widgets import Select
+
+    from fpv_uploader.tui import FpvUploaderApp
+
+    async def drive():
+        s = rig.ready()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.click("#default-erase")
+            await until(pilot, lambda: not s.cfg.import_erase)
+            await pilot.press("2")
+            await pilot.click("#default-trim")
+            await until(pilot, lambda: not s.cfg.trim_idle)
+            app.query_one("#default-panels", Select).value = "Classic"
+            await until(pilot, lambda: s.cfg.overlay_style == "current")
+            await pilot.press("3")
+            app.query_one("#default-playlist", Select).value = ""
+            await until(pilot, lambda: not s.cfg.playlist_id)
+            app.query_one("#default-playlist", Select).value = "flights"
+            await until(pilot, lambda: s.cfg.playlist_id == "flights")
+            assert not s.erase
+
+    asyncio.run(drive())
+
+
+def test_same_filename_distinguishes_import_times_and_linked_clips():
+    from fpv_uploader.tui.model import Recording, Status
+
+    def name(folder):
+        return Recording(folder + "/PICT0001.AVI", Status.READY).display_name
+
+    assert name("flight_2026-12-24_164312_1") == "26-12-24 16:43:12·1"
+    assert name("flight_2026-12-24_164312_2") != name("flight_2026-12-24_164312_1")
+    assert name("flight_2026-12-24_164312") != name("flight_2026-12-24_164313")
+
+
+def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.preview import PreviewFrame, RenderPreview, Telemetry
+
+    entered, release = Event(), Event()
+
+    def render(cfg, item, digest, *, observer, **options):
+        observer.stage("FRAMES")
+        observer.progress(10, 100)
+        frame = PreviewFrame(Image.new("RGB", (320, 240), "#287881"), 12, 10, Telemetry(amps=7))
+        observer.station._events.put((observer._show_preview, (frame,)))
+        entered.set()
+        assert release.wait(TIMEOUT)
+        return rig.render(cfg, item, digest, observer=observer, **options)
+
+    monkeypatch.setattr(pipeline, "render_source", render)
+
+    async def drive():
+        s = rig.ready()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("a")
+            try:
+                await until(pilot, lambda: entered.is_set() and app.query_one_optional(RenderPreview) is not None)
+                await until(pilot, lambda: "7.0 A" in app.query_one(RenderPreview).shown.plain)
+                assert app.stage == 2 and app.query_one(RenderPreview).size.height >= 9
+                await pilot.press("a")
+                assert not s.auto
+            finally:
+                release.set()
+            await until(pilot, lambda: app.render_target is not None)
+            assert not s.batch and not rig.uploads
+
+    asyncio.run(drive())
+
+
+def test_auto_does_not_publish_a_render_without_telemetry(rig):
+    s = rig.ready()
+    s.set_auto(True)
+    s.tick()
+    assert s.auto_job
+    s.change_config(overlay_style="off")
+    rig.pump()
+    assert not s.auto and "without telemetry" in s.flow_error
+    assert len(rig.renders) == 1 and not rig.uploads
+
+
+def test_template_change_keeps_the_number_of_edited_text(rig):
+    r = rig.rendered()
+    s = rig.station
+    r.title = "Dive #25"
+    s.change_config(title_template="Dive #{n}")
+    rig.pump()
+    assert r.preview is None and r.review_number == 25
+    rig.titles = ["Dive #27"]
+    s.start_batch([r])
+    rig.pump()
+    assert not rig.uploads and r.number == 28 and "Flight number changed" in s.flow_error
+    rig.titles = []
+    r.drop_preview()
+    s.prepare_publish(r)
+    rig.pump()
+    assert r.number == 25 and r.review_number is None
+
+
+def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    rendering, finish_render = Event(), Event()
+
+    def render(*args, **kwargs):
+        rendering.set()
+        assert finish_render.wait(TIMEOUT)
+        return rig.render(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "render_source", render)
+
+    async def drive():
+        s = rig.ready()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(120, 36)) as pilot:
+            try:
+                await pilot.click("#auto")
+                await until(pilot, lambda: rendering.is_set() and app.query_one_optional("#stop-render") is not None)
+                await pilot.press("escape")
+                assert app.screen.heading == "STOP RENDER"
+                finish_render.set()
+                await until(pilot, lambda: app.render_target is not None)
+                assert not s.batch and not rig.uploads
+                await pilot.click("#confirm")
+                await until(pilot, lambda: not s.auto)
+            finally:
+                finish_render.set()
+            await until(pilot, lambda: s.active("Publishing") is None)
+            assert s.last_upload is None and not s.batch
+
+    asyncio.run(drive())
+
+
+def test_failed_import_leaves_auto_available(rig, monkeypatch):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    def fail(cfg, **options):
+        raise importer.ImportFailure("Card copy disconnected.")
+
+    monkeypatch.setattr(importer, "run_import", fail)
+
+    async def drive():
+        s = rig.ready()
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.begin_import(s.plan)
+            await until(pilot, lambda: s.import_job.done and not app.follow_import)
+            assert app.can_toggle_auto()
+
+    asyncio.run(drive())

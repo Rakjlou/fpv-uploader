@@ -1,7 +1,9 @@
 """The data read by the views and filled in by the station."""
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from threading import Event
 
@@ -30,6 +32,17 @@ def metadata_error(title=None, description=None):
     except FpvError as exc:
         return str(exc)
     return ""
+
+
+@lru_cache(maxsize=4096)  # the views ask for the names of the whole library on every tick
+def flight_label(source):
+    path = Path(source)
+    folder = path.parent.name or path.name
+    match = re.fullmatch(r"flight_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d+))?", folder)
+    if not match:
+        return str(path)
+    date, hour, minute, second, part = match.groups()
+    return f"{date[2:]} {hour}:{minute}:{second}" + (f"·{part}" if part else "")
 
 
 @dataclass
@@ -122,10 +135,6 @@ class Job:
     def step(self):
         return self.steps[-1] if self.steps else None
 
-    @property
-    def percent(self):
-        return self.step.meter.percent if self.step else None
-
     def begin(self, name):
         self.steps.append(Step(name))
 
@@ -195,14 +204,19 @@ class Recording:
     review_number: int | None = None
     render: Job | None = None
     publish: Job | None = None
+    render_frame: object | None = None
     sync_failed: bool = False
     trace: SyncTrace = field(default_factory=SyncTrace)  # of the last render
 
     @property
     def display_name(self):
-        if self.clip:
-            return self.clip.name
-        return Path(self.record.source if self.record else self.name).name
+        return flight_label(self.record.source if self.record else self.name)
+
+    def drop_preview(self):
+        """Discard the preview, but remember the flight number that edited text was written for."""
+        if self.preview and self.review_number is None and (self.title is not None or self.description is not None):
+            self.review_number = self.preview.index
+        self.preview = None
 
     @property
     def sync_running(self):

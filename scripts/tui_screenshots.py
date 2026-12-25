@@ -18,6 +18,7 @@ from fpv_uploader.sync import synchronize
 from fpv_uploader.trim import Timeline
 from fpv_uploader.tui import FpvUploaderApp
 from fpv_uploader.tui.model import Clip, Device, ImportJob, Job, Lane, Links, Log, Recording, Status
+from fpv_uploader.tui.preview import PreviewFrame, Telemetry
 from fpv_uploader.tui.station import Station
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
@@ -56,11 +57,11 @@ class ScreenshotStation(Station):
         super().__init__(EXAMPLE / "settings.yaml")
         self.cfg = Config(videos_dir=EXAMPLE / "Clips", output_dir=EXAMPLE / "Renders",
                           done_dir=EXAMPLE / "Archive", tracks_dir=EXAMPLE / "Music", playlist_id="flights")
+        self._loaded = self._revision
         self.drone = Device("BTFL 4.5.2", lamp="ready")
         self.card = Device("DVR", lamp="ready")
         self.youtube = Device("Air75 Pilot", "Signed in", "ready")
         self.port, self.card_root = "COM4", Path("DVR")
-        self.card_total = 32_000_000_000
         self._card_scan = self.card_root, self._card_revision, []
         self.flash, self.flash_total = 12_200_000, 16_000_000
         self.playlists = {"flights": "FPV flights", "practice": "Practice packs"}
@@ -88,7 +89,7 @@ class ScreenshotStation(Station):
         self.add_event("Downloading blackbox logs over USB (about 90 KB/s)")
 
     def show_links(self):
-        folder = self.cfg.videos_dir / "flight_090"
+        folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
         self.links = Links(folder, self.clips[:2], [
             Log(1, 1, 32, "68%", {"PICT0007.AVI"}), Log(2, 1, 44, "90%", {"PICT0007.AVI", "PICT0008.AVI"}),
             Log(3, 2, 28, "81%"), Log(4, 2, 55, "100%"),
@@ -97,12 +98,13 @@ class ScreenshotStation(Station):
 
     def show_scope(self):
         self.show_render()
+        self.recordings[0].render_frame = None
         # The first scene after optical flow, with its final state on screen.
         for item in synthetic_trace():
             self._sync_item(self.recordings[0], item)
 
     def show_render(self, finished=False):
-        folder = self.cfg.videos_dir / "flight_090"
+        folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
         item = Source(folder / self.clips[0].name, folder, [folder / "blackbox.bbl"])
         record = Recording(item.relative, Status.RENDERED if finished else Status.RENDERING, self.clips[0], item)
         self.recordings = [record]
@@ -120,6 +122,12 @@ class ScreenshotStation(Station):
                 record.image = source.convert("RGB")
                 record.image.thumbnail((240, 160))
         else:
+            with Image.open(DOCS / "overlay.jpg") as source:
+                image = source.crop((160, 0, 1120, 720)).convert("RGB")
+                image.thumbnail((320, 240))
+            record.render_frame = PreviewFrame(image, 162, 146, Telemetry(
+                .56, .12, -.18, .24, 4.7, 3.8, -82, -14, 23, 326, 1.6, 781, 3.1,
+                (29000, 33000, 31000, 35000)))
             record.render = Job()
             for phase, result in (("DECODE LOGS", "10 flight(s), 360 s armed"),
                                   ("OPTICAL FLOW", "10,306 frames"), ("SYNC LOCK", "21 matching windows"),
@@ -127,19 +135,25 @@ class ScreenshotStation(Station):
                 record.render.begin(phase)
                 record.render.step.result = result
             record.render.step.meter.update(3670, 8950, 1)
-        self.add_event("Rendered video: flight_090_PICT0007.mov" if finished else
+        self.add_event("Rendered video: flight_2026-12-24_143959_PICT0007.mov" if finished else
                        "  Rendering 1920x1080 video with telemetry (H.264)")
 
 
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
-                        ("render", 2), ("scope", 2), ("publish", 3), ("setup", 4)):
+                        ("render", 2), ("scope", 2), ("publish", 3), ("auto", 1)):
         station = ScreenshotStation()
         app = FpvUploaderApp(station.config_path, station=station)
         app.animation_level = "none"
         app.stage = stage
-        if name == "import-running":
+        if name == "import":
+            station.clips = station.clips[:1]
+        elif name == "auto":
+            station.clips = []
+            station.flash = 0
+            station.set_auto(True)
+        elif name == "import-running":
             station.show_import_progress()
         elif name == "link":
             station.show_links()

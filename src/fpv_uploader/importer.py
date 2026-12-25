@@ -335,6 +335,12 @@ def _fill_flight_folder(
             raise
 
 
+def file_stamp(path: Path) -> tuple[int, int, int, int]:
+    """Identify a file's current content without reading it."""
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def run_import(
     cfg: Config,
     *,
@@ -344,6 +350,7 @@ def run_import(
     card: Path | None = None,
     videos: list[Path] | None = None,
     keep_flash: bool = False,
+    single_flight: bool = False,
     out: Callable[[str], None] = print,
     progress: Callable[[Device], ProgressFn] = lambda _: lambda *_: None,
     status: Callable[[Device, Phase], None] = lambda *_: None,
@@ -404,6 +411,10 @@ def run_import(
             used = summary.used
             out(f"    Blackbox flash used: {used / 1e6:.2f} MB of {summary.total / 1e6:.0f} MB")
 
+        if single_flight and (len(card_videos) != 1 or not used or already_imported(cfg, selected[0])):
+            raise FpvError("Auto requires one new clip and a non-empty blackbox.")
+        originals = [file_stamp(video) for video in selected]
+
         folder = cfg.videos_dir / f"flight_{datetime.now():%Y-%m-%d_%H%M%S}"
         # Discovery skips hidden folders, so it cannot pick up a partly verified import.
         staging = folder.with_name(f".{folder.name}.part")
@@ -445,6 +456,13 @@ def run_import(
 
         check_cancelled()
         if not keep:
+            # The card may have changed during the blackbox download.
+            try:
+                changed = [file_stamp(video) for video in selected] != originals
+            except OSError:
+                changed = True
+            if changed or (single_flight and find_dvr_videos(cfg, root)[1] != selected):
+                raise FpvError(f"The card changed during the import. Verified copies are in {folder}.")
             status(Device.CARD, Phase.ERASING)
             check_cancelled()
             for video in selected:

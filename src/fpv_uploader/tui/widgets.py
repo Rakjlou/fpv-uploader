@@ -16,6 +16,11 @@ BLUE = "#6CB6FF"
 CLIP_COLORS = (BLUE, "#E58CFF", "#FFB37A", "#7FE0D0")
 
 
+def gauge(fraction, width, color=AMBER, detail=""):
+    done = min(width, round(fraction * width))
+    return Text("█" * done, color).append("░" * (width - done) + detail, MUTED)
+
+
 def checked(value):
     return "■" if value else "□"
 

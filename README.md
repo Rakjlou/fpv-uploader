@@ -35,22 +35,32 @@ Before the first video, do these steps one time:
 - macOS: double-click `fpv-uploader.command`.
 - Terminal: run `uv run fpv-uploader tui`.
 
-Use the mouse or press **1** to **4** to switch between Import, Render, Publish, and Setup.
+Use the mouse or press **1** to **3** to switch between Import, Render and Publish.
 Press **G** to run the action shown at the bottom of the screen. Press **L** to see job messages.
 Press **?** for more keys and **Ctrl+Q** to quit.
 
 ### Import
 
 Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
-New clips are selected. Click a clip or press **Space** to change its selection.
-If the drone is absent, the station imports the selected clips without blackbox logs.
+The three indicators use **○** for unavailable, **●** for idle and **◆** for busy or waiting for ejection.
+Do not unplug a busy device. Eject a mounted card through the operating system before removing it.
 
-The default is to erase the copied clips after verification. The drone flash is erased only if its
-complete dump is saved and all new clips were imported. Select **Keep originals** for this import
-or change the default in Setup. Read the GO button before you start.
+The station selects new clips. If there are several, click a row or press **Space** to toggle it.
+Use **Ctrl+A** to toggle all. Without blackbox data, the station imports video only.
+**Erase after verify** sets the saved default. The button lists what will be erased.
+All copies must pass verification. The drone keeps its flash if you leave new clips on the card.
+You can cancel before erasing starts. The station starts rendering automatically unless you clear **Render on import** in Render.
 
-Remove a device when its lamp says **Safe to unplug**. If the card cannot be ejected by the
-station, eject it in the operating system. You can cancel before erasing starts.
+### Auto
+
+**Auto is off on launch. Turning it on authorizes verified erasure and public YouTube uploads
+for this session.** Choose the account and playlist in Publish and enable telemetry in Render first.
+Click **Auto** or press **A**. When the card holds exactly one new video and the drone has blackbox data,
+the station copies and verifies both, erases the originals even if manual erase is off, synchronizes,
+renders and publishes that flight. It then waits for the next flight. Other queued videos stay untouched.
+
+Turning Auto off prevents the next upload. An upload in progress continues until you stop it with **Escape**.
+An error turns Auto off so you can inspect the log and retry manually.
 
 ### Link and render
 
@@ -59,21 +69,26 @@ power-cycle row and press the number of the clip. Click or press **Space** to cy
 If one flight is split into two clips, press **B** to give its log to all clips.
 Use **X** to unassign logs and **U** to undo. Confirm the names of clips that will have no logs.
 
-Choose OSD or Classic telemetry panels and select whether to trim idle phases. Choose **Off**
-for a render without telemetry. The report shows the soundtrack. **Reroll soundtrack** renders the
-recording again. To stop a render, press **Escape** or select **Stop render**.
+Set the default telemetry style (OSD, Classic or Off) and idle trimming in Render.
+Only unfinished recordings appear here. Flight dates and times come from the import folder.
+When several clips share the same timestamp, the suffix identifies the clip.
 
-During a telemetry render, the view shows how the video is synchronized with the gyro of this flight.
-Press **V** or select **Watch sync** to see it again, until you close the station (last five recordings).
+The station follows sync automatically, then shows video samples between two columns of live
+telemetry. The picture comes from the source at the corresponding time after cuts. Video-only
+stream copies show the picture without telemetry. Press **V** to replay a recent sync. Press **Escape** to stop a render.
 
 ### Publish
 
-Sign in and select a playlist in Setup. In Publish, check the flight number, thumbnail, and visibility.
-You can edit the title and description. Public uploads ask for confirmation. If the flight number
-changes, review the new preview and check your edits before you publish.
+Sign in and select a playlist in Publish. Select a row to check its thumbnail, title, description
+and visibility. **Render again** regenerates a recording before upload.
 
-If the thumbnail or playlist step fails after an upload, select **Resume** to finish it.
-After publication, press **O** to open the video.
+**G** or the publish button sends **all ready videos** in sequence with their individual visibility
+settings, including public videos. Check the count and visibility before pressing it.
+The station refreshes the flight number for each upload. If an edited flight number changes,
+review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
+including thumbnails and playlist additions. After publication, **O** opens the latest upload.
+
+Published flights disappear from both queues. The original files still move to `done/`.
 
 ## Sources
 
@@ -182,7 +197,7 @@ Do these steps one time, in the [Google Cloud Console](https://console.cloud.goo
 3. **Configure the consent screen.** Open **Google Auth platform › Branding** and click **Get Started**. Enter the app name and your email. Select the **External** audience.
 4. **Add a test user.** In **Audience › Test users**, add the Gmail account of the channel. Keep the status **Testing**.
 5. **Create the OAuth client.** In **Clients › Create Client**, select **Desktop app**. Download the JSON file immediately: Google shows the secret only one time. Save it as `client_secret.json` in the repository folder.
-6. **Authorize.** In Setup, select **Sign in to YouTube**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
+6. **Authorize.** In Publish, select **Sign in to YouTube**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
 7. **Select the playlist.** Select **Tools › List playlists**. Copy the playlist ID into `playlist_id` in `config.yaml`.
 
 In **Testing** status, the authorization expires after 7 days. The tool then opens the browser again. Authorize again and the task continues.

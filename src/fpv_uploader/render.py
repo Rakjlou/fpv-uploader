@@ -199,7 +199,7 @@ def _validate_output(
         )
 
 
-def _run_with_frames(command: list[str], frames: FrameSource, observer: JobObserver) -> None:
+def _run_with_frames(command: list[str], source: Path, frames: FrameSource, observer: JobObserver) -> None:
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     stderr_chunks: list[bytes] = []
     reader = threading.Thread(target=lambda: stderr_chunks.append(proc.stderr.read()), daemon=True)
@@ -212,6 +212,8 @@ def _run_with_frames(command: list[str], frames: FrameSource, observer: JobObser
                 break  # ffmpeg stopped. Check its exit code and the rendered file to find out why.
             observer.check()
             observer.progress(k + 1, frames.n_frames)
+            if observer.wants_preview:
+                observer.preview(source, k / frames.fps, frames)
     except BaseException:
         proc.kill()
         raise
@@ -230,16 +232,29 @@ def render_path(cfg: Config, name: str) -> Path:
     return cfg.output_dir / f"{name}.mov"
 
 
-def _run_copy(command: list[str], observer: JobObserver) -> None:
-    # A stream copy has no frame callback. Check for Stop while draining ffmpeg's pipes.
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+def _run_copy(command: list[str], source: Path, duration: float, observer: JobObserver) -> None:
+    # A stream copy has no frame callback. Sample ffmpeg's progress pipe only for the TUI.
+    output = subprocess.DEVNULL
+    if observer.wants_preview:
+        command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
+        output = subprocess.PIPE
+        observer.preview(source, 0)
+    last = 0
+    with subprocess.Popen(command, stdout=output, stderr=subprocess.PIPE,
                           encoding="utf-8", errors="replace") as proc:
         try:
             while True:
                 observer.check()
-                with suppress(subprocess.TimeoutExpired):
+                try:
                     _, stderr = proc.communicate(timeout=0.1)
                     break
+                except subprocess.TimeoutExpired as pending:
+                    # TimeoutExpired carries the accumulated bytes, possibly ending mid-line.
+                    value, newline, _ = (pending.output or b"").rpartition(b"out_time_us=")[2].partition(b"\n")
+                    if newline and value.strip().isdigit() and (position := int(value)) > last:
+                        last = position
+                        observer.progress(position, round(duration * 1_000_000))
+                        observer.preview(source, position / 1_000_000)
         except BaseException:
             proc.kill()
             raise
@@ -291,10 +306,10 @@ def render_video(
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         if overlay is None:
             command = build_command(ffmpeg, source, track_paths, duration, cfg, output_part)
-            _run_copy(command, observer)
+            _run_copy(command, source, duration, observer)
         else:
             command = build_overlay_command(ffmpeg, source, track_paths, duration, cfg, output_part, overlay)
-            _run_with_frames(command, overlay, observer)
+            _run_with_frames(command, source, overlay, observer)
         observer.check()
         observer.stage("VERIFY")
         # Verify the staged file so cancellation does not leave an incomplete final MOV.

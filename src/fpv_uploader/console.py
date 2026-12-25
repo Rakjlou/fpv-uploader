@@ -2,6 +2,7 @@
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from threading import Lock
 
 ProgressFn = Callable[[int, int], None]
@@ -29,6 +30,7 @@ class JobObserver:
 
     # The sync builds its trace items only for an observer that shows them.
     wants_sync = False
+    wants_preview = False
 
     def sync(self, item: object) -> None:
         """Receive one item of sync_trace.py."""
@@ -41,6 +43,9 @@ class JobObserver:
 
     def message(self, text: str) -> None:
         pass
+
+    def preview(self, source: Path, seconds: float, frames: object | None = None) -> None:
+        """Offer the current output time and optional overlay for a live preview."""
 
     def check(self) -> None:
         pass
