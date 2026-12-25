@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It was developed on Windows and is being ported to macOS. The README is the user documentation, written in Simplified Technical English.
+`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It runs on Windows and macOS. The README is the user documentation, written in Simplified Technical English.
 
 ## Commands
 
@@ -99,7 +99,7 @@ and the listed sources' sidecars.
 
 ## Working method
 
-**Claude (Opus) supervises, Codex writes the code.** Codex writes code changes, including tests and fixes found in review. The exception is an edit Claude can finish in a handful of tool calls (a typo, a one-line fix, a constant): Claude makes it directly, then runs the tests. For everything else, Claude scopes the change and writes the brief for Codex. When Codex is done, Claude reads its diff, runs the tests and checks the result against the real use case. If something is wrong, Claude sends it back to Codex with a precise correction brief instead of editing the code itself. Claude does not accept a change it has not reviewed.
+**Claude (Opus) supervises, and Codex writes the sizeable code changes.** Hand Codex a change when it is well scoped and big enough to repay the brief and the review: a feature, a refactor across modules, a new test file. Claude makes a change directly when it can finish it in a handful of tool calls, including small fixes found while reviewing a Codex diff, then runs the tests. For delegated work, Claude writes one precise brief, then reads the diff, runs the tests and checks the result against the real use case. A large correction goes back to Codex with a precise brief. Claude does not accept a change it has not reviewed.
 
 To call Codex, write the brief to a file in the scratchpad, then run it non-interactively from the repo root:
 
