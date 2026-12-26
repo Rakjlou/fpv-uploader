@@ -170,6 +170,35 @@ def test_synchronize_skips_only_cycles_that_must_start_after_the_video(monkeypat
     assert len(calls) == searched
 
 
+def test_synchronize_skips_unmatched_cycles_that_ended_before_the_video() -> None:
+    rng = np.random.default_rng(42)
+    earlier = [[make_flight(10, 30, rng)], [make_flight(15, 5, rng)]]
+    recorded = make_flight(10, 50, rng)
+    flow = make_flow([recorded], 0.001, 8, 50, rng)  # power-on 8 s before the first frame
+    flights, clock = synchronize(flow, [*earlier, [recorded]])
+    assert [f.gyro is recorded.gyro for f in flights] == [True]
+    assert clock.to_video(flights[0].start) == pytest.approx(2 / 1.001, abs=0.012)
+
+
+@pytest.mark.parametrize("offset", [
+    -5,    # power-on during the video: the unmatched cycle can be in it
+    0.03,  # power-on 30 ms before the video: within the clock uncertainty
+])
+def test_synchronize_reports_an_unmatched_cycle_that_can_be_in_the_video(monkeypatch, scenario, offset) -> None:
+    flights, _ = scenario
+    results = iter([SyncError("Ambiguous"), SyncError("Too little"), ClockModel(0, offset)])
+
+    def find(*args):
+        result = next(results)
+        if isinstance(result, SyncError):
+            raise result
+        return result
+
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    with pytest.raises(SyncError, match="Power cycle 1/3: Ambiguous"):
+        synchronize(np.array([[0, 150]]), [flights[:1]] * 3)
+
+
 def test_short_clip_can_recover_from_poor_coarse_drift() -> None:
     rng = np.random.default_rng(0)
     flight = make_flight(12.3, 26, rng)

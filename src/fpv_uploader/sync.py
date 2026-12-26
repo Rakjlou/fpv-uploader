@@ -594,8 +594,8 @@ def synchronize(
 
     Search the full recording independently for every power cycle. Restricting the
     next search to the remaining video could hide a rival or a conflict in flash order.
-    The logs can continue after the recording stops. Leave out a cycle only when flash order
-    and the verified clock before it prove that none of its armings can be in the video.
+    The logs can start before the recording and continue after it stops. Leave out a cycle only when
+    flash order and the verified clock of another cycle prove that none of its armings can be in the video.
     """
     observer.check()
     trace = observer.sync if observer.wants_sync else None
@@ -608,6 +608,8 @@ def synchronize(
         return flights, clock
 
     aligned = []
+    failure = None  # error of the first cycle without a match, until a later cycle proves that it came before the video
+    held = []  # trace items after that error. If it stands, the last scene shown must be the one that failed.
     for i, cycle in enumerate(cycles, 1):
         observer.check()
         label = f"Power cycle {i}/{len(cycles)}"
@@ -621,9 +623,15 @@ def synchronize(
                 break
         observer.message(f"    {label} ({len(cycle)} arming(s))")
         try:
-            clock = find_clock(flow, cycle, observer.message, trace, (i, len(cycles)))
+            clock = find_clock(flow, cycle, observer.message, held.append if trace and failure else trace,
+                               (i, len(cycles)))
         except SyncError as exc:
-            raise SyncError(f"{label}: {exc}") from exc
+            error = SyncError(f"{label}: {exc}")
+            if aligned:
+                raise error from exc
+            observer.message(f"    {error}")
+            failure = failure or error
+            continue
 
         # Time zero on the new clock must come after the previous disarm,
         # even when the armings themselves do not overlap.
@@ -634,7 +642,19 @@ def synchronize(
         mapped = [replace(f, t=clock.to_video(f.t)) for f in cycle]
         if mapped[0].end <= flow[0, 0] or mapped[-1].start >= flow[-1, 1]:
             raise SyncError(f"{label}: some armings fall outside the recording.")
+        if failure:
+            # Every earlier cycle ended before this power-on. The fastest allowed clock gives the latest one.
+            latest = mapped[0].start - cycle[0].start / (1 + MAX_DRIFT)
+            if latest > flow[0, 0]:
+                raise failure
+            observer.message(f"    Earlier power cycles skipped. They ended before {latest:+.2f} s, "
+                             "before the video starts.")
+            for item in held:
+                trace(item)
+            failure = None
         observer.message(f"    Power-on at {boot:+.2f} s, armings from {mapped[0].start:.2f} to {mapped[-1].end:.2f} s")
         aligned.extend(mapped)
+    if failure:
+        raise failure
     # Only the timestamps were transformed. No samples are generated in the gaps.
     return aligned, ClockModel(0.0, 0.0)

@@ -74,6 +74,20 @@ def test_every_power_cycle_has_its_own_scenes() -> None:
         (kind, cycle, 2) for cycle in (1, 2) for kind in (SearchTrace, RefineTrace, VerifyTrace)]
 
 
+def test_an_unmatched_cycle_stays_on_screen_unless_a_later_cycle_rules_it_out() -> None:
+    rng = np.random.default_rng(42)
+    unmatched, recorded = [make_flight(10, 30, rng)], [make_flight(10, 50, rng)]
+    skipped = Collect()
+    synchronize(make_flow(recorded, 0.001, 8, 50, rng), [unmatched, recorded], skipped)
+    assert [(type(item), item.cycle) for item in skipped.items] == [
+        (SearchTrace, 1), (SearchTrace, 2), (RefineTrace, 2), (VerifyTrace, 2)]
+
+    failed = Collect()
+    with pytest.raises(SyncError, match="Power cycle 1/2"):
+        synchronize(make_flow(recorded, 0.001, -5, 60, rng), [unmatched, recorded], failed)
+    assert [(type(item), item.cycle) for item in failed.items] == [(SearchTrace, 1)]
+
+
 def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries, sample_video) -> None:
     ffmpeg, ffprobe = ffmpeg_binaries
     pts = video_frame_times(ffprobe, sample_video)

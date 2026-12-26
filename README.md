@@ -135,7 +135,10 @@ Set `overlay_style: current` for the previous flat panels with a 3D drone.
 The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
 If the drone restarts during a recording, keep the complete blackbox flash dump in the flight folder.
 The tool uses the order of the logs to detect clock resets. It checks each power cycle against the full video.
-All cycles must match in order. The tool skips a power cycle only if its first arming must be after the end of the video.
+All cycles must match in order. The tool skips a power cycle only if the clock of another cycle proves that it is not in the video:
+- Its first arming must be after the end of the video.
+- It does not match, and the drone restarted after it but before the start of the video.
+
 A short cycle with too little movement can prevent the render.
 If the synchronization is not certain, the tool stops with an error and makes no video. It never guesses.
 See the [synchronization review](docs/synchronization.md) for test results and how to check past flights.
